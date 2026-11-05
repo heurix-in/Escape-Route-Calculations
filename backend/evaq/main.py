@@ -1,0 +1,883 @@
+"""EVAQ REST API (FastAPI)."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+from pathlib import Path
+from typing import Literal, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import ENGINE_NAME, ENGINE_VERSION, calibration as calib
+from .demo import MPU as DEMO_MPU, demo_model, draw_plant
+from .engine.congestion import simulate
+from .engine.network import Overrides
+from .engine.routing import calculate, heatmap, route_from_point
+from .interpret import feature_candidates, merge_detected
+from .models import Calibration, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
+from .pdf import ingest
+from .revision.compare import compare_results, network_diff, transform_points, visual_diff
+from .storage import Store, new_id, now
+
+app = FastAPI(title="EVAQ – Escape Route & Evacuation Time Analysis", version=ENGINE_VERSION)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+store = Store()
+
+MAX_UPLOAD = 150 * 1024 * 1024
+
+
+def _404(fn, *a):
+    try:
+        return fn(*a)
+    except KeyError:
+        raise HTTPException(404, "Not found")
+
+
+@app.exception_handler(calib.CalibrationError)
+async def _cal_err(_req, exc):
+    return JSONResponse(status_code=409, content={"detail": str(exc), "code": "calibration_required"})
+
+
+# ---------------------------------------------------------------------------
+# Meta / dashboard
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health")
+def health():
+    return dict(status="ok", engine=ENGINE_NAME, version=ENGINE_VERSION, ocr_available=ingest.ocr_available())
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    projects = []
+    alerts = []
+    totals = dict(projects=0, drawings=0, locations=0, personnel=0, runs=0)
+    revisions = []
+    for p in store.list_projects():
+        drawings = store.list_drawings(p.id)
+        active = next((d for d in drawings if d.id == p.active_drawing_id), drawings[-1] if drawings else None)
+        latest = store.latest_run(p.id, active.id) if active else None
+        model = store.get_model(p.id, active.id) if active else DrawingModel()
+        totals["projects"] += 1
+        totals["drawings"] += len(drawings)
+        totals["locations"] += len(model.locations)
+        totals["personnel"] += sum(l.personnel for l in model.locations)
+        totals["runs"] += len(store.list_runs(p.id))
+        for d in drawings:
+            revisions.append(dict(project_id=p.id, project=p.info.name, drawing_id=d.id, revision=d.revision_label,
+                                  filename=d.filename, uploaded_at=d.uploaded_at, status=d.status,
+                                  calibrated=d.calibration.status == "confirmed"))
+            if d.calibration.status != "confirmed":
+                alerts.append(dict(level="warning", project_id=p.id, project=p.info.name,
+                                   message=f"Drawing Rev {d.revision_label} ({d.filename}) not calibrated – calculations blocked"))
+        if latest:
+            s = latest["summary"]
+            if s["no_route"]:
+                alerts.append(dict(level="critical", project_id=p.id, project=p.info.name,
+                                   message=f"{s['no_route']} location(s) / {s['personnel_without_route']} personnel without a viable escape route"))
+            if s["exceeding_criteria"]:
+                alerts.append(dict(level="critical", project_id=p.id, project=p.info.name,
+                                   message=f"{s['exceeding_criteria']} location(s) exceed the project travel-time/distance criteria"))
+            if s["single_route_dependent"]:
+                alerts.append(dict(level="warning", project_id=p.id, project=p.info.name,
+                                   message=f"{s['single_route_dependent']} location(s) depend on a single escape route"))
+            if s["provisional"]:
+                alerts.append(dict(level="info", project_id=p.id, project=p.info.name,
+                                   message=f"{s['provisional']} result(s) rely on unverified geometry (provisional)"))
+        projects.append(dict(project=p.model_dump(include={"id", "info", "updated_at", "active_drawing_id"}),
+                             drawings=len(drawings),
+                             active_revision=active.revision_label if active else None,
+                             active_drawing_id=active.id if active else None,
+                             calibrated=bool(active and active.calibration.status == "confirmed"),
+                             locations=len(model.locations), destinations=len(model.destinations),
+                             latest_run=dict(id=latest["id"], created_at=latest["created_at"], summary=latest["summary"]) if latest else None))
+    revisions.sort(key=lambda r: r["uploaded_at"], reverse=True)
+    return dict(totals=totals, projects=projects, alerts=alerts, recent_revisions=revisions[:10])
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects")
+def list_projects():
+    return [p.model_dump() for p in store.list_projects()]
+
+
+@app.post("/api/projects")
+def create_project(info: ProjectInfo):
+    p = Project(id=new_id("p"), info=info, created_at=now(), updated_at=now())
+    store.save_project(p)
+    store.audit(p.id, "project.create", info.name)
+    return p.model_dump()
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: str):
+    p = _404(store.get_project, pid)
+    return dict(**p.model_dump(), drawings=[d.model_dump() for d in store.list_drawings(pid)])
+
+
+@app.put("/api/projects/{pid}")
+def update_project(pid: str, info: ProjectInfo):
+    p = _404(store.get_project, pid)
+    p.info = info
+    store.save_project(p)
+    store.audit(pid, "project.update", info.name)
+    return p.model_dump()
+
+
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: str):
+    _404(store.get_project, pid)
+    store.delete_project(pid)
+    return dict(ok=True)
+
+
+@app.get("/api/projects/{pid}/settings")
+def get_settings(pid: str):
+    return _404(store.get_project, pid).settings.model_dump()
+
+
+@app.put("/api/projects/{pid}/settings")
+def put_settings(pid: str, s: Settings):
+    p = _404(store.get_project, pid)
+    p.settings = s
+    store.save_project(p)
+    store.audit(pid, "settings.update", "Calculation settings updated")
+    return s.model_dump()
+
+
+@app.get("/api/projects/{pid}/audit")
+def audit(pid: str):
+    _404(store.get_project, pid)
+    return store.read_audit(pid)
+
+
+@app.post("/api/demo")
+def create_demo():
+    """Demo project: Rev A (approved, calibrated, verified network) and Rev B (revised layout)."""
+    p = Project(id=new_id("p"), info=ProjectInfo(
+        name="Demo Gas Processing Facility", facility="EVAQ Demo Plant", client="Demo Client",
+        location="Onshore", project_number="EVQ-DEMO-001", engineer="Process Safety",
+        description="Demonstration project with escape-route drawings Rev A and Rev B."), created_at=now(), updated_at=now())
+    p.settings.criteria.max_travel_time_s = 150
+    p.settings.delays.door_opening_s = 2.0
+    store.save_project(p)
+    store.audit(p.id, "project.create", "Demo project")
+    ids = {}
+    for rev in ("A", "B"):
+        did = new_id("d")
+        data = draw_plant(rev)
+        path = store.save_pdf(p.id, did, data)
+        info = ingest.ingest(path)
+        d = Drawing(id=did, project_id=p.id, filename=f"DEMO-PP-001_Rev{rev}.pdf", revision_label=rev,
+                    parent_id=ids.get("A"), uploaded_at=now(), page_index=info["default_page"], pages=info["pages"],
+                    meta=info["meta"], calibration_candidates=info["calibration_candidates"])
+        d.calibration = calib.from_scale_ratio(500)
+        d.calibration.note = "Scale 1:500 @ A3 from title block, verified against 20 m scale bar."
+        d.calibration.confidence = "high"
+        d.model_version = 1
+        if rev == "A":
+            d.status, d.approved_at = "approved", now()
+        store.save_drawing(d)
+        store.save_model(p.id, did, demo_model(rev))
+        store.save_analysis(p.id, did, _analysis_slim(info))
+        store.audit(p.id, "drawing.upload", f"Rev {rev}", drawing_id=did)
+        ids[rev] = did
+    p.active_drawing_id = ids["A"]
+    store.save_project(p)
+    run = _run_calc(p.id, ids["A"], CalcRequest(label="Baseline Rev A"))
+    return dict(project=p.model_dump(), drawings=ids, run_id=run["id"])
+
+
+# ---------------------------------------------------------------------------
+# Drawings
+# ---------------------------------------------------------------------------
+
+
+def _analysis_slim(info: dict) -> dict:
+    return dict(meta=info["meta"].model_dump() if hasattr(info["meta"], "model_dump") else info["meta"],
+                texts=info["texts"][:3000], annotations=info["annotations"], ocr_used=info["ocr_used"],
+                ocr_available=info["ocr_available"], stats=info["stats"],
+                calibration_candidates=info["calibration_candidates"])
+
+
+@app.post("/api/projects/{pid}/drawings")
+async def upload_drawing(
+    pid: str,
+    file: UploadFile = File(...),
+    revision_label: str = Form("A"),
+    clone_from: Optional[str] = Form(None),
+    align: bool = Form(True),
+    notes: str = Form(""),
+):
+    p = _404(store.get_project, pid)
+    data = await file.read()
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "File too large")
+    if not data[:1024].lstrip().startswith(b"%PDF"):
+        raise HTTPException(400, "File is not a PDF")
+    did = new_id("d")
+    path = store.save_pdf(pid, did, data)
+    try:
+        info = ingest.ingest(path)
+    except Exception as e:  # corrupt PDF
+        store.delete_drawing(pid, did)
+        raise HTTPException(400, f"Could not read PDF: {e}")
+    d = Drawing(id=did, project_id=pid, filename=file.filename or "drawing.pdf", revision_label=revision_label,
+                parent_id=clone_from, uploaded_at=now(), page_index=info["default_page"], pages=info["pages"],
+                meta=info["meta"], calibration=info["calibration"], calibration_candidates=info["calibration_candidates"],
+                notes=notes)
+    model = DrawingModel()
+    clone_note = None
+    if clone_from:
+        parent = _404(store.get_drawing, pid, clone_from)
+        model = store.get_model(pid, clone_from).model_copy(deep=True)
+        if parent.calibration.status == "confirmed" and d.calibration.status != "confirmed":
+            d.calibration = parent.calibration.model_copy()
+            d.calibration.note = f"Inherited from Rev {parent.revision_label} – verify scale of the revised sheet. " + parent.calibration.note
+            d.calibration.status = "suggested"
+        if align:
+            clone_note = _align_model(pid, parent, d, model)
+    store.save_drawing(d)
+    store.save_model(pid, did, model)
+    store.save_analysis(pid, did, _analysis_slim(info))
+    store.audit(pid, "drawing.upload", f"{d.filename} Rev {revision_label}", drawing_id=did, cloned_from=clone_from)
+    if not p.active_drawing_id:
+        p.active_drawing_id = did
+        store.save_project(p)
+    return dict(drawing=d.model_dump(), alignment=clone_note)
+
+
+def _align_model(pid: str, parent: Drawing, d: Drawing, model: DrawingModel) -> dict:
+    """Transform cloned geometry onto the revised sheet when the sheets are offset/scaled."""
+    import cv2
+    import pymupdf as fitz
+
+    da = fitz.open(store.pdf_path(pid, parent.id))
+    db = fitz.open(store.pdf_path(pid, d.id))
+    ia, za = ingest.render_page(da[parent.page_index], 72)
+    ib, zb = ingest.render_page(db[d.page_index], 72)
+    from .revision.compare import register
+
+    # homography rev→base; we need base→rev for the cloned model
+    H, info = register(cv2.cvtColor(ia, cv2.COLOR_BGR2GRAY), cv2.cvtColor(ib, cv2.COLOR_BGR2GRAY))
+    import numpy as np
+
+    Hm = np.array(H)
+    if np.allclose(Hm, np.eye(3), atol=1e-3) or info.get("quality") == "low":
+        return dict(applied=False, registration=info)
+    Hinv = np.linalg.inv(Hm).tolist()
+
+    def tf(pts):
+        return transform_points(Hinv, za, zb, pts)
+
+    for n in model.nodes:
+        n.x, n.y = tf([[n.x, n.y]])[0]
+    for e in model.edges:
+        if e.points:
+            e.points = tf(e.points)
+    for z in model.zones:
+        z.points = tf(z.points)
+    for l in model.locations:
+        l.x, l.y = tf([[l.x, l.y]])[0]
+    for t in model.destinations:
+        t.x, t.y = tf([[t.x, t.y]])[0]
+    return dict(applied=True, registration=info)
+
+
+@app.get("/api/projects/{pid}/drawings/{did}")
+def get_drawing(pid: str, did: str):
+    d = _404(store.get_drawing, pid, did)
+    return dict(drawing=d.model_dump(), analysis=store.get_analysis(pid, did))
+
+
+class DrawingPatch(BaseModel):
+    revision_label: Optional[str] = None
+    page_index: Optional[int] = None
+    notes: Optional[str] = None
+
+
+@app.patch("/api/projects/{pid}/drawings/{did}")
+def patch_drawing(pid: str, did: str, body: DrawingPatch):
+    d = _404(store.get_drawing, pid, did)
+    if body.revision_label is not None:
+        d.revision_label = body.revision_label
+    if body.notes is not None:
+        d.notes = body.notes
+    if body.page_index is not None and body.page_index != d.page_index:
+        if not 0 <= body.page_index < len(d.pages):
+            raise HTTPException(400, "Invalid page index")
+        d.page_index = body.page_index
+        doc = ingest.open_pdf(store.pdf_path(pid, did))
+        a = ingest.analyse_page(doc, body.page_index)
+        d.meta = a["meta"]
+        d.calibration = a["calibration"]
+        d.calibration_candidates = a["calibration_candidates"]
+        store.save_analysis(pid, did, _analysis_slim(a))
+        store.audit(pid, "drawing.sheet", f"Sheet {body.page_index + 1} selected – calibration reset", drawing_id=did)
+    store.save_drawing(d)
+    return d.model_dump()
+
+
+@app.delete("/api/projects/{pid}/drawings/{did}")
+def delete_drawing(pid: str, did: str):
+    _404(store.get_drawing, pid, did)
+    store.delete_drawing(pid, did)
+    p = store.get_project(pid)
+    if p.active_drawing_id == did:
+        rest = store.list_drawings(pid)
+        p.active_drawing_id = rest[-1].id if rest else None
+        store.save_project(p)
+    store.audit(pid, "drawing.delete", did)
+    return dict(ok=True)
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/pdf")
+def get_pdf(pid: str, did: str):
+    _404(store.get_drawing, pid, did)
+    return FileResponse(store.pdf_path(pid, did), media_type="application/pdf")
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/page.png")
+def page_png(pid: str, did: str, page: Optional[int] = None, dpi: float = Query(100, ge=20, le=300)):
+    d = _404(store.get_drawing, pid, did)
+    png = ingest.page_png(store.pdf_path(pid, did), d.page_index if page is None else page, dpi, max_px=6000)
+    return Response(png, media_type="image/png")
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/model")
+def get_model(pid: str, did: str):
+    d = _404(store.get_drawing, pid, did)
+    return dict(model=store.get_model(pid, did).model_dump(), version=d.model_version)
+
+
+class ModelPut(BaseModel):
+    model: DrawingModel
+    version: Optional[int] = None
+    note: str = ""
+
+
+@app.put("/api/projects/{pid}/drawings/{did}/model")
+def put_model(pid: str, did: str, body: ModelPut):
+    d = _404(store.get_drawing, pid, did)
+    if body.version is not None and body.version != d.model_version:
+        raise HTTPException(409, f"Model was modified elsewhere (server version {d.model_version}). Reload before saving.")
+    ids = [n.id for n in body.model.nodes]
+    if len(ids) != len(set(ids)):
+        raise HTTPException(400, "Duplicate node IDs")
+    store.save_model(pid, did, body.model)
+    d.model_version += 1
+    store.save_drawing(d)
+    m = body.model
+    store.audit(pid, "model.save", body.note or f"{len(m.nodes)} nodes, {len(m.edges)} segments, "
+                f"{sum(1 for e in m.edges if e.status == 'confirmed')} confirmed", drawing_id=did, version=d.model_version)
+    return dict(version=d.model_version)
+
+
+# ---------------------------------------------------------------------------
+# Calibration
+# ---------------------------------------------------------------------------
+
+
+class CalibrationReq(BaseModel):
+    method: Literal["two_point", "scale_ratio", "confirm_suggested", "candidate", "reset"]
+    p1: Optional[list[float]] = None
+    p2: Optional[list[float]] = None
+    known_distance_m: Optional[float] = None
+    ratio: Optional[float] = None
+    paper: Optional[str] = None
+    candidate_index: Optional[int] = None
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/calibration")
+def set_calibration(pid: str, did: str, req: CalibrationReq):
+    d = _404(store.get_drawing, pid, did)
+    page = d.pages[d.page_index]
+    try:
+        if req.method == "two_point":
+            if not req.p1 or not req.p2:
+                raise calib.CalibrationError("Two points are required")
+            cal = calib.two_point(req.p1, req.p2, req.known_distance_m)
+        elif req.method == "scale_ratio":
+            cal = calib.from_scale_ratio(req.ratio, (page.width, page.height), req.paper)
+        elif req.method == "candidate":
+            c = d.calibration_candidates[req.candidate_index or 0]
+            cal = Calibration(status="confirmed", metres_per_unit=c["metres_per_unit"], method=c["method"],
+                              scale_ratio=c["ratio"], confidence=c["confidence"], note="Engineer confirmed: " + c["label"],
+                              confirmed_at=now())
+        elif req.method == "confirm_suggested":
+            if not d.calibration.metres_per_unit:
+                raise calib.CalibrationError("No suggested calibration to confirm")
+            cal = d.calibration.model_copy()
+            cal.status = "confirmed"
+            cal.confirmed_at = now()
+            cal.note = "Engineer confirmed. " + cal.note
+        else:
+            cal = Calibration()
+    except (calib.CalibrationError, IndexError) as e:
+        raise HTTPException(400, str(e))
+    d.calibration = cal
+    store.save_drawing(d)
+    store.audit(pid, "calibration.set", f"{cal.method or 'reset'}: {cal.metres_per_unit or 0:.6f} m/unit ({cal.confidence})",
+                drawing_id=did)
+    return cal.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Interpretation
+# ---------------------------------------------------------------------------
+
+
+class InterpretReq(BaseModel):
+    apply: bool = False
+    replace_previous: bool = True
+    method: Literal["auto", "vector", "raster"] = "auto"
+    dpi: float = 150
+    level: str = "L0"
+    clearance_m: float = 0.5
+    mode: Literal["skeleton", "hybrid", "visibility"] = "hybrid"
+    ink_threshold: int = 110
+    max_obstacle_m2: float = 2500.0
+    hsv: Optional[dict] = None
+
+
+def _page(pid, did):
+    d = _404(store.get_drawing, pid, did)
+    doc = ingest.open_pdf(store.pdf_path(pid, did))
+    return d, doc, doc[d.page_index]
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/green-routes")
+def interpret_green(pid: str, did: str, req: InterpretReq):
+    from .vision import green_routes
+
+    d, doc, page = _page(pid, did)
+    res = green_routes.detect(page, prefer=req.method, dpi=req.dpi, hsv=req.hsv)
+    res["source"] = "detected_arrow"
+    for n in res["nodes"]:
+        n["level"] = req.level
+    for e in res["edges"]:
+        e["kind"] = "exit_route"
+    merged = None
+    if req.apply:
+        m = store.get_model(pid, did)
+        merged = merge_detected(m, res, token=f"{new_id()[:4]}", level=req.level,
+                                replace_sources={"detected_arrow"} if req.replace_previous else None)
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        store.save_drawing(d)
+        store.audit(pid, "interpret.green_routes", f"{res['stats']} – added as PROPOSED", drawing_id=did)
+    doc.close()
+    return dict(result=res, merged=merged, version=d.model_version)
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/walkable")
+def interpret_walkable(pid: str, did: str, req: InterpretReq):
+    from .vision import walkable
+
+    d, doc, page = _page(pid, did)
+    m = store.get_model(pid, did)
+    mpu = d.calibration.metres_per_unit if d.calibration.status in ("confirmed", "suggested") else None
+    res = walkable.generate(page, m, mpu, clearance_m=req.clearance_m, mode=req.mode, level=req.level,
+                            ink_threshold=req.ink_threshold, max_obstacle_m2=req.max_obstacle_m2)
+    res["source"] = "generated_skeleton"
+    merged = None
+    if req.apply:
+        merged = merge_detected(m, res, token=f"{new_id()[:4]}", level=req.level,
+                                replace_sources={"generated_skeleton", "generated_visibility", "generated"} if req.replace_previous else None)
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        store.save_drawing(d)
+        store.audit(pid, "interpret.walkable", f"{res['stats']} – added as PROPOSED", drawing_id=did)
+    doc.close()
+    return dict(result=res, merged=merged, version=d.model_version)
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/features")
+def interpret_features(pid: str, did: str):
+    d, doc, page = _page(pid, did)
+    ex = ingest.extract_page(page)
+    texts = ex["texts"]
+    if not texts and d.pages[d.page_index].is_raster and ingest.ocr_available():
+        img, z = ingest.render_page(page, 200)
+        texts = ingest.ocr_page(img, z)
+    res = feature_candidates(texts, ex["paths"])
+    res["ocr_available"] = ingest.ocr_available()
+    doc.close()
+    return res
+
+
+class PreprocessReq(BaseModel):
+    dpi: float = 150
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/preprocess")
+def preprocess(pid: str, did: str, req: PreprocessReq):
+    """Scanned-drawing enhancement preview (deskew, denoise, contrast)."""
+    import cv2
+
+    d, doc, page = _page(pid, did)
+    img, _ = ingest.render_page(page, req.dpi)
+    out, info = ingest.preprocess_scan(img)
+    ok, png = cv2.imencode(".png", out)
+    doc.close()
+    return Response(png.tobytes(), media_type="image/png", headers={"X-EVAQ-Preprocess": str(info)})
+
+
+# ---------------------------------------------------------------------------
+# Locations import
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/locations/import")
+async def import_locations(pid: str, did: str, file: UploadFile = File(...),
+                           coord_units: Literal["page", "metres"] = Form("page"), replace: bool = Form(False)):
+    d = _404(store.get_drawing, pid, did)
+    raw = await file.read()
+    rows: list[dict] = []
+    name = (file.filename or "").lower()
+    if name.endswith((".xlsx", ".xlsm")):
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.active
+        it = ws.iter_rows(values_only=True)
+        header = [str(h or "").strip().lower() for h in next(it)]
+        for r in it:
+            if any(v is not None for v in r):
+                rows.append({header[i]: r[i] for i in range(min(len(header), len(r)))})
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+        rows = [{(k or "").strip().lower(): v for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
+    if coord_units == "metres":
+        mpu = calib.require_confirmed(d.calibration)
+    m = store.get_model(pid, did)
+    if replace:
+        m.locations = []
+    existing = {l.id for l in m.locations}
+    created, unplaced, errors = [], [], []
+    for i, r in enumerate(rows, 2):
+        nm = str(r.get("name") or r.get("location") or r.get("location name") or "").strip()
+        if not nm:
+            errors.append(f"Row {i}: missing name")
+            continue
+        lid = str(r.get("id") or r.get("location id") or f"LOC-{len(m.locations) + len(created) + 1:02d}").strip()
+        while lid in existing:
+            lid = lid + "-1"
+        try:
+            pers = int(float(r.get("personnel") or r.get("occupancy") or r.get("persons") or 1))
+        except ValueError:
+            errors.append(f"Row {i}: invalid personnel count")
+            continue
+        base = dict(id=lid, name=nm, personnel=pers, level=str(r.get("level") or r.get("floor") or "L0"),
+                    category=str(r.get("category") or "normal"),
+                    assigned_destination=(str(r.get("assigned_destination") or r.get("destination") or "") or None),
+                    start_delay_s=float(r.get("start_delay_s") or 0))
+        x, y = r.get("x"), r.get("y")
+        if x in (None, "") or y in (None, ""):
+            unplaced.append(base)
+            continue
+        try:
+            x, y = float(x), float(y)
+        except ValueError:
+            errors.append(f"Row {i}: invalid coordinates")
+            continue
+        if coord_units == "metres":
+            x, y = x / mpu, y / mpu
+        loc = Location(x=x, y=y, **base)
+        m.locations.append(loc)
+        existing.add(lid)
+        created.append(loc.model_dump())
+    store.save_model(pid, did, m)
+    d.model_version += 1
+    store.save_drawing(d)
+    store.audit(pid, "locations.import", f"{len(created)} placed, {len(unplaced)} awaiting placement", drawing_id=did)
+    return dict(created=created, unplaced=unplaced, errors=errors, version=d.model_version)
+
+
+# ---------------------------------------------------------------------------
+# Calculations
+# ---------------------------------------------------------------------------
+
+
+class CalcRequest(BaseModel):
+    closed_edges: list[str] = []
+    closed_nodes: list[str] = []
+    unavailable_destinations: list[str] = []
+    location_ids: Optional[list[str]] = None
+    label: str = ""
+    save: bool = True
+    settings: Optional[Settings] = None
+
+
+def _ctx(pid, did, settings_override=None):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    m = store.get_model(pid, did)
+    s = settings_override or p.settings
+    ref = dict(id=d.id, revision_label=d.revision_label, filename=d.filename, page_index=d.page_index,
+               model_version=d.model_version, title=d.meta.title, drawing_number=d.meta.drawing_number)
+    return p, d, m, s, ref
+
+
+def _ov(req) -> Overrides:
+    return Overrides(set(req.closed_edges), set(req.closed_nodes), set(req.unavailable_destinations))
+
+
+def _run_calc(pid, did, req: CalcRequest) -> dict:
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    run = calculate(m, d.calibration, s, _ov(req), ref, req.location_ids)
+    run["kind"] = "calculation"
+    run["label"] = req.label or ("Closure scenario" if (req.closed_edges or req.closed_nodes or req.unavailable_destinations) else "")
+    if req.save:
+        store.save_run(pid, run)
+        store.audit(pid, "calculation.run", f"Rev {d.revision_label}: {run['summary']['valid_routes']}/{run['summary']['total_locations']} routes, "
+                    f"max {run['summary']['max_time_s']} s", drawing_id=did, run_id=run["id"])
+    return run
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/calculate")
+def run_calculation(pid: str, did: str, req: CalcRequest):
+    return _run_calc(pid, did, req)
+
+
+class PointReq(BaseModel):
+    x: float
+    y: float
+    level: str = "L0"
+    category: str = "normal"
+    closed_edges: list[str] = []
+    unavailable_destinations: list[str] = []
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/route-from-point")
+def point_route(pid: str, did: str, req: PointReq):
+    p, d, m, s, _ = _ctx(pid, did)
+    return route_from_point(m, d.calibration, s, req.x, req.y, req.level, req.category,
+                            Overrides(set(req.closed_edges), set(), set(req.unavailable_destinations)))
+
+
+class HeatReq(BaseModel):
+    category: str = "normal"
+    include_pre_movement: bool = False
+    closed_edges: list[str] = []
+    unavailable_destinations: list[str] = []
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/heatmap")
+def run_heatmap(pid: str, did: str, req: HeatReq):
+    p, d, m, s, _ = _ctx(pid, did)
+    return heatmap(m, d.calibration, s, Overrides(set(req.closed_edges), set(), set(req.unavailable_destinations)),
+                   req.category, req.include_pre_movement)
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/simulate")
+def run_simulation(pid: str, did: str, req: CalcRequest):
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    res = simulate(m, d.calibration, s, _ov(req))
+    res.update(kind="simulation", created_at=now(), drawing=ref, label=req.label,
+               engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
+               summary=dict(population=res["population"], clearance_time_s=res["clearance_time_s"],
+                            free_flow_max_s=res["free_flow_max_s"]),
+               overrides=dict(closed_edges=req.closed_edges, unavailable_destinations=req.unavailable_destinations))
+    if req.save:
+        store.save_run(pid, res)
+        store.audit(pid, "simulation.run", f"Rev {d.revision_label}: clearance {res['clearance_time_s']} s for {res['population']} persons",
+                    drawing_id=did, run_id=res["id"])
+    return res
+
+
+@app.get("/api/projects/{pid}/runs")
+def list_runs(pid: str, drawing_id: Optional[str] = None, kind: Optional[str] = None):
+    _404(store.get_project, pid)
+    return store.list_runs(pid, drawing_id, kind)
+
+
+@app.get("/api/projects/{pid}/runs/{rid}")
+def get_run(pid: str, rid: str):
+    return _404(store.get_run, pid, rid)
+
+
+# ---------------------------------------------------------------------------
+# Revisions
+# ---------------------------------------------------------------------------
+
+
+class CompareReq(BaseModel):
+    base_id: str
+    revised_id: str
+
+
+def _compare(pid: str, base_id: str, rev_id: str) -> dict:
+    p = _404(store.get_project, pid)
+    b = _404(store.get_drawing, pid, base_id)
+    r = _404(store.get_drawing, pid, rev_id)
+    mb, mr = store.get_model(pid, base_id), store.get_model(pid, rev_id)
+    import pymupdf as fitz
+
+    da, db = fitz.open(store.pdf_path(pid, base_id)), fitz.open(store.pdf_path(pid, rev_id))
+    ia, za = ingest.render_page(da[b.page_index], 100)
+    ib, _ = ingest.render_page(db[r.page_index], 100)
+    vis = visual_diff(ia, ib, p.settings.diff_colors, za)
+    mpu = b.calibration.metres_per_unit or r.calibration.metres_per_unit or 1.0
+    nd = network_diff(mb, mr, tol=max(0.5 / mpu, 1.0))
+    run_b = _run_calc(pid, base_id, CalcRequest(label=f"Comparison baseline Rev {b.revision_label}"))
+    run_r = _run_calc(pid, rev_id, CalcRequest(label=f"Comparison revised Rev {r.revision_label}"))
+    res = compare_results(run_b, run_r, mb, mr, nd)
+    cmp = dict(
+        id=new_id("c"), created_at=now(),
+        base=dict(id=b.id, revision_label=b.revision_label, filename=b.filename, run_id=run_b["id"], summary=run_b["summary"]),
+        revised=dict(id=r.id, revision_label=r.revision_label, filename=r.filename, run_id=run_r["id"], summary=run_r["summary"]),
+        visual=dict(registration=vis["registration"], stats=vis["stats"], regions=vis["regions"], zoom=za,
+                    width=ia.shape[1], height=ia.shape[0]),
+        network=nd, results=res, colors=p.settings.diff_colors.model_dump(),
+    )
+    store.save_comparison(pid, cmp, vis["overlay_png"])
+    store.audit(pid, "revision.compare", f"Rev {b.revision_label} → Rev {r.revision_label}: {res['summary']}", comparison_id=cmp["id"])
+    return cmp
+
+
+@app.post("/api/projects/{pid}/compare")
+def compare(pid: str, req: CompareReq):
+    return _compare(pid, req.base_id, req.revised_id)
+
+
+@app.get("/api/projects/{pid}/comparisons")
+def list_comparisons(pid: str):
+    _404(store.get_project, pid)
+    return store.list_comparisons(pid)
+
+
+@app.get("/api/projects/{pid}/comparisons/{cid}")
+def get_comparison(pid: str, cid: str):
+    return _404(store.get_comparison, pid, cid)
+
+
+@app.get("/api/projects/{pid}/comparisons/{cid}/overlay.png")
+def comparison_overlay(pid: str, cid: str):
+    f = _404(store.comparison_png, pid, cid)
+    if not f.exists():
+        raise HTTPException(404, "No overlay")
+    return FileResponse(f, media_type="image/png")
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/approve")
+def approve(pid: str, did: str):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    calib.require_confirmed(d.calibration)
+    for o in store.list_drawings(pid):
+        if o.id != did and o.status == "approved":
+            o.status = "superseded"
+            store.save_drawing(o)
+    d.status, d.approved_at = "approved", now()
+    store.save_drawing(d)
+    p.active_drawing_id = did
+    store.save_project(p)
+    store.audit(pid, "revision.approve", f"Rev {d.revision_label} approved – navigation graph rebuilt", drawing_id=did)
+    run = _run_calc(pid, did, CalcRequest(label=f"Approved Rev {d.revision_label}"))
+    cmp = None
+    if d.parent_id:
+        try:
+            cmp = _compare(pid, d.parent_id, did)
+        except (HTTPException, calib.CalibrationError):
+            cmp = None
+    return dict(drawing=d.model_dump(), run_id=run["id"], comparison_id=cmp["id"] if cmp else None)
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+
+
+def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
+    p = _404(store.get_project, pid)
+    did = drawing_id or p.active_drawing_id
+    if not did:
+        raise HTTPException(400, "No drawing")
+    d = _404(store.get_drawing, pid, did)
+    run = _404(store.get_run, pid, run_id) if run_id else store.latest_run(pid, did)
+    if run is None:
+        run = _run_calc(pid, did, CalcRequest(label="Report"))
+    sim = _404(store.get_run, pid, simulation_id) if simulation_id else store.latest_run(pid, did, "simulation")
+    cmp = _404(store.get_comparison, pid, comparison_id) if comparison_id else None
+    if cmp is None:
+        for c in store.list_comparisons(pid):
+            if c["revised"]["id"] == did or c["base"]["id"] == did:
+                cmp = store.get_comparison(pid, c["id"])
+                break
+    m = store.get_model(pid, did)
+    hm = None
+    try:
+        hm = heatmap(m, d.calibration, p.settings)
+    except calib.CalibrationError:
+        pass
+    cbase = None
+    if cmp:
+        try:
+            cbase = store.get_drawing(pid, cmp["base"]["id"])
+        except KeyError:
+            cbase = None
+    return dict(project=p, drawing=d, model=m, run=run, simulation=sim, comparison=cmp, heatmap=hm,
+                pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60),
+                comparison_png=str(store.comparison_png(pid, cmp["id"])) if cmp else None,
+                comparison_base_pdf=store.pdf_path(pid, cbase.id) if cbase else None,
+                comparison_base_page=cbase.page_index if cbase else 0)
+
+
+@app.get("/api/projects/{pid}/reports/pdf")
+def report_pdf(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+               comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+    from .reports.pdf_report import build_pdf
+
+    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    data = build_pdf(ctx)
+    store.audit(pid, "report.pdf", f"Rev {ctx['drawing'].revision_label}, run {ctx['run']['id']}")
+    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.pdf"
+    return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/projects/{pid}/reports/xlsx")
+def report_xlsx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+    from .reports.tables import build_xlsx
+
+    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    data = build_xlsx(ctx)
+    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.xlsx"
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/projects/{pid}/reports/csv")
+def report_csv(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None):
+    from .reports.tables import build_csv
+
+    ctx = _report_ctx(pid, drawing_id, run_id, None, None)
+    fn = f"EVAQ_results_Rev{ctx['drawing'].revision_label}.csv"
+    return Response(build_csv(ctx["run"]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+# ---------------------------------------------------------------------------
+# Static frontend (production build)
+# ---------------------------------------------------------------------------
+
+_dist = Path(os.environ.get("EVAQ_FRONTEND_DIST", Path(__file__).resolve().parents[2] / "frontend" / "dist"))
+if _dist.exists():
+    app.mount("/assets", StaticFiles(directory=_dist / "assets"), name="assets")
+
+    @app.get("/{full_path:path}")
+    def spa(full_path: str):
+        f = _dist / full_path
+        if full_path and f.is_file() and _dist in f.resolve().parents:
+            return FileResponse(f)
+        return FileResponse(_dist / "index.html")

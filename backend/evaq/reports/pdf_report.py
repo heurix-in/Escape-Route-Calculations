@@ -1,0 +1,407 @@
+"""Engineering calculation report (PDF, ReportLab)."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from datetime import datetime, timezone
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import (CondPageBreak, Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer,
+                                Table, TableStyle)
+
+from .. import ENGINE_NAME, ENGINE_VERSION
+from . import render
+
+NAVY = colors.HexColor("#101C32")
+BLUE = colors.HexColor("#183B64")
+TEAL = colors.HexColor("#00A99D")
+LIGHT = colors.HexColor("#F4F7FB")
+RED = colors.HexColor("#DC3545")
+ORANGE = colors.HexColor("#F59E0B")
+
+ss = getSampleStyleSheet()
+H1 = ParagraphStyle("H1", parent=ss["Heading1"], fontSize=14, textColor=NAVY, spaceBefore=10, spaceAfter=6)
+H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontSize=11, textColor=BLUE, spaceBefore=6, spaceAfter=4)
+BODY = ParagraphStyle("B", parent=ss["BodyText"], fontSize=8.5, leading=11, alignment=TA_LEFT)
+SMALL = ParagraphStyle("S", parent=BODY, fontSize=7, leading=8.5)
+CELL = ParagraphStyle("C", parent=BODY, fontSize=7, leading=8.4)
+
+
+def _f(v, nd=1, unit=""):
+    if v is None:
+        return "–"
+    if isinstance(v, (int, float)):
+        return f"{v:,.{nd}f}{unit}"
+    return str(v)
+
+
+def _table(rows, widths=None, header=True, zebra=True, font=7):
+    data = [[Paragraph(str(c), CELL) if isinstance(c, str) and len(c) > 18 else c for c in r] for r in rows]
+    t = Table(data, colWidths=widths, repeatRows=1 if header else 0)
+    st = [("FONT", (0, 0), (-1, -1), "Helvetica", font), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+          ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CBD5E1")),
+          ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+          ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]
+    if header:
+        st += [("BACKGROUND", (0, 0), (-1, 0), BLUE), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+               ("FONT", (0, 0), (-1, 0), "Helvetica-Bold", font)]
+    if zebra:
+        for i in range(1 if header else 0, len(rows)):
+            if i % 2 == 0:
+                st.append(("BACKGROUND", (0, i), (-1, i), LIGHT))
+    t.setStyle(TableStyle(st))
+    return t
+
+
+def _kv(pairs, w1=55 * mm, w2=115 * mm):
+    return _table([[k, Paragraph(str(v if v not in (None, "") else "–"), CELL)] for k, v in pairs], [w1, w2], header=False)
+
+
+def _img(jpeg: bytes, width=170 * mm):
+    from reportlab.lib.utils import ImageReader
+
+    ir = ImageReader(io.BytesIO(jpeg))
+    w, h = ir.getSize()
+    return Image(io.BytesIO(jpeg), width=width, height=width * h / w)
+
+
+def _status_label(r):
+    s = r["status"]
+    return {"ok": "OK", "exceeds_criteria": "EXCEEDS CRITERIA", "no_route": "NO VIABLE ROUTE",
+            "not_connected": "NOT CONNECTED", "invalid_start": "INVALID START"}.get(s, s) + (
+        " (PROVISIONAL)" if "provisional" in r["flags"] else "")
+
+
+def build_pdf(ctx: dict) -> bytes:
+    p, d, m, run = ctx["project"], ctx["drawing"], ctx["model"], ctx["run"]
+    sim, cmp, hm = ctx.get("simulation"), ctx.get("comparison"), ctx.get("heatmap")
+    s = run["settings"]
+    buf = io.BytesIO()
+    title = f"Escape Route & Evacuation Time Analysis – {p.info.name}"
+
+    def on_page(c, doc):
+        c.saveState()
+        c.setFillColor(NAVY)
+        c.rect(0, A4[1] - 14 * mm, A4[0], 14 * mm, fill=1, stroke=0)
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(15 * mm, A4[1] - 9 * mm, "EVAQ")
+        c.setFont("Helvetica", 8)
+        c.drawString(30 * mm, A4[1] - 9 * mm, title[:110])
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica", 7)
+        c.drawString(15 * mm, 8 * mm, f"{p.info.project_number}  |  Drawing {d.meta.drawing_number or d.filename} Rev {d.revision_label}"
+                                     f"  |  Run {run['id']}  |  {ENGINE_NAME} {ENGINE_VERSION}")
+        c.drawRightString(A4[0] - 15 * mm, 8 * mm, f"Page {doc.page}")
+        c.restoreState()
+
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=20 * mm,
+                            bottomMargin=15 * mm, title=title, author="EVAQ")
+    S: list = []
+    # ---- cover ----
+    S += [Spacer(1, 20 * mm), Paragraph("ESCAPE ROUTE &amp; EVACUATION TIME ANALYSIS", ParagraphStyle(
+        "T", parent=H1, fontSize=20, leading=24)), Paragraph("Engineering Calculation Report", H2), Spacer(1, 6 * mm)]
+    sm = run["summary"]
+    S.append(_kv([
+        ("Project", p.info.name), ("Facility", p.info.facility), ("Project number", p.info.project_number),
+        ("Drawing", f"{d.meta.drawing_number or d.filename} – Rev {d.revision_label} ({d.status})"),
+        ("Calculation run", f"{run['id']} – {run['created_at']}"),
+        ("Starting locations / personnel", f"{sm['total_locations']} / {sm['total_personnel']}"),
+        ("Valid routes / no viable route", f"{sm['valid_routes']} / {sm['no_route']}"),
+        ("Maximum estimated escape time", _f(sm["max_time_s"], 1, " s")),
+        ("Locations exceeding criteria", sm["exceeding_criteria"]),
+        ("Single-route-dependent locations", sm["single_route_dependent"]),
+        ("Provisional results (unverified geometry)", sm["provisional"]),
+        ("Report generated", datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    ]))
+    if sm["provisional"]:
+        S += [Spacer(1, 4 * mm), Paragraph(
+            "<font color='#DC3545'><b>NOTE:</b> Some results depend on unverified (proposed) route geometry and are "
+            "PROVISIONAL. They must not be used as final engineering results until the geometry is verified.</font>", BODY)]
+    S.append(PageBreak())
+
+    sec = [0]
+
+    def H(text):
+        sec[0] += 1
+        S.append(CondPageBreak(40 * mm))
+        S.append(Paragraph(f"{sec[0]}. {text}", H1))
+
+    H("Project Information")
+    S.append(_kv([("Project name", p.info.name), ("Project number", p.info.project_number), ("Client", p.info.client),
+                  ("Responsible engineer", p.info.engineer), ("Description", p.info.description)]))
+    H("Facility Information")
+    S.append(_kv([("Facility", p.info.facility), ("Location", p.info.location),
+                  ("Levels modelled", ", ".join(f"{l.name} ({l.id}, EL {l.elevation_m:+.2f} m)" for l in m.levels))]))
+    H("Drawing Information")
+    pg = d.pages[d.page_index]
+    S.append(_kv([("File", d.filename), ("Title", d.meta.title), ("Drawing number", d.meta.drawing_number),
+                  ("Sheet", f"{d.page_index + 1} of {len(d.pages)}"), ("Page size", f"{pg.width:.0f} × {pg.height:.0f} pt ({d.meta.paper_size})"),
+                  ("Rotation", f"{pg.rotation}°"), ("Content", "raster / scanned" if pg.is_raster else f"vector ({pg.vector_count} paths, {pg.text_count} words)"),
+                  ("Scale text found", d.meta.scale_text)]))
+    H("Drawing Revision")
+    S.append(_kv([("Revision", d.revision_label), ("Revision text on drawing", d.meta.revision_text), ("Status", d.status),
+                  ("Approved", d.approved_at), ("Parent revision", d.parent_id), ("Model version", d.model_version),
+                  ("Model hash (SHA-256/16)", run["model_hash"])]))
+    H("Scale Calibration")
+    c = run["calibration"]
+    S.append(_kv([("Status", c["status"]), ("Method", c["method"]), ("Metres per page unit", _f(c["metres_per_unit"], 6)),
+                  ("Equivalent scale (at PDF page size)", f"1:{c['scale_ratio']:.1f}" if c.get("scale_ratio") else "–"),
+                  ("Confidence", c["confidence"]), ("Reference", f"{_f(c.get('measured_units'), 2)} units = {_f(c.get('known_distance_m'), 3)} m" if c.get("known_distance_m") else "–"),
+                  ("Note", c["note"]), ("Confirmed", c.get("confirmed_at"))]))
+    H("Calculation Methodology")
+    for t in [
+        "The plant escape network is represented as a weighted, directed graph. Nodes are junctions, doors, stair landings, "
+        "access points, starting locations and safe destinations; edges are verified walkable route segments carrying their "
+        "physical length (from the calibrated drawing), type, width, vertical rise and direction restrictions.",
+        f"Routes are optimised by Dijkstra's algorithm for minimum estimated {'travel time' if s['objective'] == 'time' else 'distance'}. "
+        "Each segment is evaluated independently: travel time = segment distance / applicable speed. Stair segments use the "
+        "distance along the pitch with ascent/descent speeds; ladders use vertical travel speed. Segment times are summed.",
+        "Total estimated individual escape time = A (horizontal walking time) + B (vertical movement time) + C (additional "
+        "configured delays: doors, access restrictions, and – only if enabled – pre-movement allowances).",
+        "Alternative routes are found by penalising segments of previously found routes. The number of edge-independent routes "
+        "is the maximum flow (unit capacity) between the starting location and the set of available destinations; one "
+        "independent route means single-route dependency, with the critical segment(s) given by the minimum cut.",
+        "Population congestion effects, where assessed, are evaluated separately (Section 14) and are not included in the "
+        "individual free-flow times.",
+    ]:
+        S.append(Paragraph(t, BODY))
+        S.append(Spacer(1, 2))
+    H("Assumptions")
+    for a in run["assumptions"]:
+        S.append(Paragraph("• " + a, BODY))
+    if run["warnings"]:
+        S.append(Paragraph("Model validation warnings", H2))
+        for w in run["warnings"][:60]:
+            S.append(Paragraph("• " + w, SMALL))
+    H("Walking Speed Parameters")
+    rows = [["Profile", "Horizontal (m/s)", "Stair up (m/s)", "Stair down (m/s)", "Ladder (m/s)", "Ramp (m/s)"]]
+    for sp in s["speed_profiles"].values():
+        rows.append([sp["name"], _f(sp["horizontal"], 2), _f(sp["stair_up"], 2), _f(sp["stair_down"], 2),
+                     _f(sp["ladder"], 2) if sp["ladder"] else "not permitted", _f(sp.get("ramp"), 2)])
+    S.append(_table(rows))
+    dl = s["delays"]
+    S.append(Spacer(1, 3))
+    S.append(_kv([("Profile override", s["conditions"]["profile_override"] or "none (per personnel category)"),
+                  ("Reduced visibility", f"{'yes' if s['conditions']['reduced_visibility'] else 'no'} (factor {s['conditions']['visibility_factor']})"),
+                  ("Pre-movement allowances included", "yes" if dl["include_pre_movement"] else "no"),
+                  ("Reaction / alarm / decision / PPE", f"{dl['reaction_s']} / {dl['alarm_recognition_s']} / {dl['decision_s']} / {dl['ppe_s']} s"),
+                  ("Door opening per door", f"{dl['door_opening_s']} s"), ("Local congestion allowance", f"{dl['local_congestion_s']} s"),
+                  ("Criteria", f"time ≤ {s['criteria']['max_travel_time_s'] or '–'} s, distance ≤ {s['criteria']['max_distance_m'] or '–'} m ({s['criteria']['basis']})")]))
+    S.append(Paragraph("Speeds are user-configurable engineering inputs and do not represent regulatory criteria.", SMALL))
+
+    H("Starting Location Register")
+    rows = [["ID", "Name", "Level", "Personnel", "Category", "X (m)", "Y (m)", "Assigned dest."]]
+    mpu = c["metres_per_unit"]
+    for l in m.locations:
+        rows.append([l.id, l.name, l.level, l.personnel, l.category, _f(l.x * mpu, 1), _f(l.y * mpu, 1), l.assigned_destination or "–"])
+    S.append(_table(rows, [18 * mm, 45 * mm, 12 * mm, 16 * mm, 25 * mm, 16 * mm, 16 * mm, 22 * mm]))
+    S.append(Paragraph("Coordinates in metres from the top-left corner of the calibrated sheet.", SMALL))
+    H("Safe Destination Register")
+    rows = [["ID", "Name", "Category", "Level", "Capacity", "Available", "Accessible", "X (m)", "Y (m)"]]
+    for t in m.destinations:
+        rows.append([t.id, t.name, t.category.replace("_", " "), t.level, t.capacity or "–", "yes" if t.available else "NO",
+                     "yes" if t.accessible else "no", _f(t.x * mpu, 1), _f(t.y * mpu, 1)])
+    S.append(_table(rows))
+
+    # route overview image
+    try:
+        img, z = render.base_image(ctx["pdf_path"], d.page_index)
+        render.draw_network(img, m, z)
+        render.draw_routes(img, run, m, z)
+        S += [Spacer(1, 4), Paragraph("Figure 1 – Verified route network and calculated escape routes", H2), _img(render.to_jpeg(img))]
+    except Exception as e:  # pragma: no cover
+        S.append(Paragraph(f"(route figure unavailable: {e})", SMALL))
+
+    res = run["results"]
+    H("Escape Route Distance Calculations")
+    rows = [["ID", "Location", "Destination", "Route distance (m)", "Access leg (m)", "Segments", "Status"]]
+    for r in res:
+        rows.append([r["location_id"], r["name"], r.get("destination_name") or "–", _f(r.get("distance_m"), 1),
+                     _f(r.get("access_leg_m"), 1), len(r.get("segments", [])), _status_label(r)])
+    S.append(_table(rows, [16 * mm, 38 * mm, 35 * mm, 22 * mm, 18 * mm, 14 * mm, 37 * mm]))
+    H("Individual Travel Time Calculations")
+    rows = [["ID", "Location", "A Walk (s)", "B Vertical (s)", "C Delay (s)", "Total (s)", "Criteria"]]
+    for r in res:
+        rows.append([r["location_id"], r["name"], _f(r.get("walk_time_s")), _f(r.get("vertical_time_s")),
+                     _f(r.get("additional_delay_s")), _f(r.get("total_time_s")),
+                     "EXCEEDS" if "exceeds_criteria" in r["flags"] else ("–" if r.get("total_time_s") is None else "within")])
+    S.append(_table(rows, [16 * mm, 46 * mm, 20 * mm, 22 * mm, 20 * mm, 20 * mm, 36 * mm]))
+    for r in res:
+        if not r.get("segments"):
+            continue
+        rows = [["#", "Segment", "Type", "Dist. (m)", "Rise (m)", "Speed (m/s)", "Walk (s)", "Vert. (s)", "Delay (s)"]]
+        for sg in r["segments"]:
+            rows.append([sg["seq"], sg["edge_id"], sg["kind"], _f(sg["distance_m"], 2), _f(sg["rise_m"], 2),
+                         _f(sg["speed_mps"], 2), _f(sg["walk_time_s"]), _f(sg["vertical_time_s"]),
+                         _f(sg["delay_s"]) + (f" ({'; '.join(sg['delay_reasons'])})" if sg["delay_reasons"] else "")])
+        for pm in r.get("pre_movement", []):
+            rows.append(["", pm["label"], "allowance", "", "", "", "", "", _f(pm["seconds"])])
+        rows.append(["", "TOTAL", "", _f(r["distance_m"], 2), "", "", _f(r["walk_time_s"]), _f(r["vertical_time_s"]),
+                     _f(r["additional_delay_s"])])
+        S.append(KeepTogether([Paragraph(f"{r['location_id']} {r['name']} → {r['destination_name']}: "
+                                         f"total {r['total_time_s']:.1f} s", H2), _table(rows)]))
+    H("Vertical Movement Calculations")
+    rows = [["Location", "Segment", "Type", "Rise (m)", "Travel length (m)", "Speed (m/s)", "Time (s)"]]
+    for r in res:
+        for sg in r.get("segments", []):
+            if sg["kind"] in ("stair", "ladder", "ramp"):
+                rows.append([r["name"], sg["edge_id"], sg["kind"], _f(sg["rise_m"], 2), _f(sg["distance_m"], 2),
+                             _f(sg["speed_mps"], 2), _f(sg["vertical_time_s"] or sg["walk_time_s"])])
+    S.append(_table(rows) if len(rows) > 1 else Paragraph("No vertical movement on calculated routes.", BODY))
+    H("Congestion Analysis")
+    if sim:
+        S.append(Paragraph(f"Model: {sim['model']}. Population {sim['population']}, evacuated {sim['evacuated']}. "
+                           f"Total population clearance time <b>{_f(sim['clearance_time_s'])} s</b> "
+                           f"(maximum individual free-flow time {_f(sim['free_flow_max_s'])} s).", BODY))
+        rows = [["Location", "Persons", "Free-flow (s)", "Congested mean (s)", "Congested last (s)", "Congestion delay (s)"]]
+        for l in sim["locations"]:
+            rows.append([l["name"], l["personnel"], _f(l.get("free_flow_total_s")), _f(l.get("congested_mean_s")),
+                         _f(l.get("congested_max_s")), _f(l.get("congestion_delay_s"))])
+        S.append(_table(rows))
+        rows = [["Segment", "Type", "Eff. width (m)", "Capacity (p/s)", "Persons", "Max queue", "Mean wait (s)"]]
+        for b in sim["bottlenecks"][:15]:
+            rows.append([b["edge_id"] + (f" / door {b['door']}" if b["door"] else ""), b["kind"], _f(b["effective_width_m"], 2),
+                         _f(b["capacity_pps"], 2), b["persons"], b["max_queue"], _f(b["mean_wait_s"])])
+        S += [Spacer(1, 3), Paragraph("Bottlenecks (ranked by total waiting time)", H2), _table(rows)]
+        for w in sim["warnings"][:10]:
+            S.append(Paragraph("• " + w, SMALL))
+    else:
+        S.append(Paragraph("Population congestion modelling was not performed for this revision.", BODY))
+    H("Alternative Escape Route Analysis")
+    rows = [["Location", "Independent routes", "Primary (m / s)", "Alternatives (dest, m, s, overlap)", "Critical segment(s)"]]
+    for r in res:
+        alts = "; ".join(f"{a['destination_name']}: {a['distance_m']:.0f} m / {a['total_time_s']:.0f} s ({a['overlap_with_primary'] * 100:.0f}%)"
+                         for a in r.get("alternatives", [])) or "none"
+        rows.append([r["name"], r["independent_routes"] if r["independent_routes"] < 99 else "≥2",
+                     f"{_f(r.get('distance_m'), 0)} / {_f(r.get('total_time_s'), 0)}", alts, ", ".join(r["critical_edges"]) or "–"])
+    S.append(_table(rows, [32 * mm, 20 * mm, 22 * mm, 72 * mm, 34 * mm]))
+    pd_rows = [["Location"] + [t.name for t in m.destinations]]
+    for r in res:
+        pdm = {x["destination_id"]: x for x in r.get("per_destination", [])}
+        pd_rows.append([r["name"]] + [(f"{pdm[t.id]['distance_m']:.0f} m / {pdm[t.id]['total_time_s']:.0f} s" if t.id in pdm and pdm[t.id]["reachable"] else "not reachable") for t in m.destinations])
+    S += [Spacer(1, 3), Paragraph("Primary / secondary destination comparison", H2), _table(pd_rows)]
+    if run["overrides"]["closed_edges"] or run["overrides"]["unavailable_destinations"]:
+        S.append(Paragraph(f"Closure scenario: closed segments {run['overrides']['closed_edges']}, unavailable destinations "
+                           f"{run['overrides']['unavailable_destinations']}.", BODY))
+    H("Critical Locations")
+    crit = [r for r in res if r["status"] != "ok" or r["single_route_dependent"] or "provisional" in r["flags"]]
+    if crit:
+        rows = [["Location", "Personnel", "Issue(s)"]]
+        for r in crit:
+            rows.append([r["name"], r["personnel"], Paragraph("<br/>".join(r["warnings"]) or _status_label(r), CELL)])
+        S.append(_table(rows, [45 * mm, 20 * mm, 115 * mm]))
+    else:
+        S.append(Paragraph("No critical locations identified for the configured criteria.", BODY))
+    H("Escape Route Heatmap")
+    if hm:
+        try:
+            img, z = render.base_image(ctx["pdf_path"], d.page_index)
+            render.draw_heatmap(img, hm, m, z)
+            S.append(_img(render.to_jpeg(img)))
+            S.append(Paragraph("Bands (visualisation only, not acceptance limits): " + ", ".join(
+                f"<font color='{b['color']}'>■</font> {b['label']}" for b in hm["bands"]) + ". Values exist only on the "
+                "verified route network; open or non-walkable areas are not coloured.", SMALL))
+        except Exception as e:  # pragma: no cover
+            S.append(Paragraph(f"(heatmap unavailable: {e})", SMALL))
+    else:
+        S.append(Paragraph("Heatmap not available (calibration not confirmed).", BODY))
+    H("Drawing Revision Comparison")
+    if cmp:
+        S.append(Paragraph(f"Rev {cmp['base']['revision_label']} ({cmp['base']['filename']}) compared with Rev "
+                           f"{cmp['revised']['revision_label']} ({cmp['revised']['filename']}). Registration: "
+                           f"{cmp['visual']['registration']['method']} (quality {cmp['visual']['registration']['quality']}).", BODY))
+        if ctx.get("comparison_png") and ctx.get("comparison_base_pdf"):
+            jpg = render.comparison_image(ctx["comparison_base_pdf"], ctx.get("comparison_base_page", 0), ctx["comparison_png"])
+            if jpg:
+                S.append(_img(jpg))
+                col = cmp["colors"]
+                S.append(Paragraph(f"<font color='{col['added']}'>■</font> new geometry  <font color='{col['removed']}'>■</font> removed  "
+                                   f"<font color='{col['modified']}'>■</font> modified  <font color='{col['unchanged']}'>■</font> unchanged", SMALL))
+        ns = cmp["network"]["summary"]
+        S.append(Paragraph(f"Route network: {ns['added']} segments added, {ns['removed']} removed, {ns['modified']} modified, "
+                           f"{ns['unchanged']} unchanged.", BODY))
+        rows = [["Element", "ID", "Change", "Detail"]]
+        for e in cmp["network"]["edges"]:
+            if e["cls"] != "unchanged":
+                rows.append(["segment", e["id"], e["cls"], f"{e['kind']} {', '.join(e.get('changes', []))}"])
+        for z in cmp["network"]["zones"]:
+            rows.append(["zone", z["id"], z["cls"], f"{z['kind']} {z['label']}"])
+        for t in cmp["network"]["destinations"]:
+            if t["cls"] != "unchanged":
+                rows.append(["destination", t["id"], t["cls"], ", ".join(t.get("changes", []))])
+        if len(rows) > 1:
+            S.append(_table(rows, [25 * mm, 25 * mm, 22 * mm, 108 * mm]))
+    else:
+        S.append(Paragraph("No revision comparison available for this drawing.", BODY))
+    H("Before-and-After Calculation Results")
+    if cmp:
+        rows = [["Location", "Prev. dist (m)", "Rev. dist (m)", "Prev. time (s)", "Rev. time (s)", "Δ (s)", "Δ %", "Reason(s)"]]
+        for r in cmp["results"]["rows"]:
+            rows.append([r["name"], _f(r.get("previous_distance_m")), _f(r.get("revised_distance_m")), _f(r.get("previous_time_s")),
+                         _f(r.get("revised_time_s")), _f(r.get("delta_time_s")), _f(r.get("pct_change"), 1),
+                         Paragraph("; ".join(r["reasons"]) or r["impact"], CELL)])
+        S.append(_table(rows, [28 * mm, 16 * mm, 16 * mm, 16 * mm, 16 * mm, 13 * mm, 12 * mm, 63 * mm]))
+    else:
+        S.append(Paragraph("Not applicable.", BODY))
+    H("Engineering Observations")
+    obs = []
+    if sm["max_time_s"] is not None:
+        worst = max((r for r in res if r.get("total_time_s") is not None), key=lambda r: r["total_time_s"])
+        obs.append(f"The longest estimated individual escape time is {worst['total_time_s']:.0f} s from {worst['name']} "
+                   f"to {worst['destination_name']} ({worst['distance_m']:.0f} m).")
+    for r in res:
+        if r["status"] in ("no_route", "not_connected", "invalid_start"):
+            obs.append(f"{r['name']}: no viable escape route – {'; '.join(r['warnings'])}.")
+        if "exceeds_criteria" in r["flags"]:
+            obs.append(f"{r['name']} exceeds the project criterion ({r['total_time_s']:.0f} s).")
+    if sm["single_route_dependent"]:
+        obs.append(f"{sm['single_route_dependent']} location(s) rely on a single escape route; provision of an independent "
+                   "alternative route should be reviewed.")
+    if sim and sim.get("clearance_time_s") and sim.get("free_flow_max_s"):
+        obs.append(f"Population clearance time ({sim['clearance_time_s']:.0f} s) vs. longest free-flow time "
+                   f"({sim['free_flow_max_s']:.0f} s) indicates the effect of congestion and bottlenecks.")
+    if cmp:
+        cs = cmp["results"]["summary"]
+        obs.append(f"Revision impact: {cs['increased']} location(s) increased, {cs['decreased']} decreased, "
+                   f"{cs['became_inaccessible']} became inaccessible; {cs['affected_personnel']} personnel affected.")
+    for o in obs or ["No specific observations."]:
+        S.append(Paragraph("• " + o, BODY))
+    H("Limitations and Recommendations")
+    for t in [
+        "Results are only as accurate as the drawing calibration and the verified route network. Field verification of "
+        "escape route availability, widths and obstructions is recommended.",
+        "Individual travel times assume unimpeded movement at the configured speeds; congestion is addressed only where the "
+        "population model has been run.",
+        "Automatically detected or generated geometry is proposed only; any result using it is marked provisional.",
+        "Movement speeds, delays and criteria are project inputs and should be agreed in the basis of design.",
+        "Re-run the analysis after any layout revision; use the revision comparison to confirm acceptability of changes.",
+    ]:
+        S.append(Paragraph("• " + t, BODY))
+    # audit trail
+    S.append(PageBreak())
+    S.append(Paragraph("Appendix – Calculation Audit Trail", H1))
+    settings_hash = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()[:16]
+    S.append(_kv([("Calculation engine", f"{run['engine']['name']} {run['engine']['version']}"), ("Run ID", run["id"]),
+                  ("Run timestamp (UTC)", run["created_at"]), ("Drawing ID / revision", f"{d.id} / Rev {d.revision_label}"),
+                  ("Model version / hash", f"{run['drawing'].get('model_version')} / {run['model_hash']}"),
+                  ("Settings hash", settings_hash),
+                  ("Segments used / excluded", f"{run['network']['segments_used']} / {len(run['network']['segments_excluded'])}"),
+                  ("Proposed segments used", ", ".join(run["network"]["proposed_segments_used"]) or "none")]))
+    rows = [["Location", "Start (page units)", "Destination (page units)", "Route segments"]]
+    for r in res:
+        rows.append([r["location_id"], f"{r['start_xy'][0]:.1f}, {r['start_xy'][1]:.1f}",
+                     f"{r['destination_xy'][0]:.1f}, {r['destination_xy'][1]:.1f}" if r.get("destination_xy") else "–",
+                     Paragraph(" → ".join(sg["edge_id"] for sg in r.get("segments", [])) or "–", CELL)])
+    S += [Spacer(1, 3), _table(rows, [22 * mm, 30 * mm, 32 * mm, 96 * mm])]
+    rows = [["Time (UTC)", "Action", "Detail"]]
+    for a in ctx.get("audit", [])[:40]:
+        rows.append([a["at"], a["action"], Paragraph(str(a.get("detail", ""))[:200], CELL)])
+    S += [Spacer(1, 3), Paragraph("Project activity log (latest)", H2), _table(rows, [35 * mm, 35 * mm, 110 * mm])]
+    doc.build(S, onFirstPage=on_page, onLaterPages=on_page)
+    return buf.getvalue()
