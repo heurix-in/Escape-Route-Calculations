@@ -231,7 +231,7 @@ def estimate_skew(binary: np.ndarray) -> float:
     if lines is None:
         return 0.0
     angles = []
-    for x1, y1, x2, y2 in lines[:, 0]:
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
         a = np.degrees(np.arctan2(y2 - y1, x2 - x1))
         a = ((a + 45) % 90) - 45
         if abs(a) < 10:

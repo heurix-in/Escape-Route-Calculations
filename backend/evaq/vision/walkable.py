@@ -33,13 +33,24 @@ from .graphbuild import assemble, prune_spurs, simplify, skeleton_polylines, to_
 from .green_routes import green_mask
 
 
-def _contours_to_polys(mask: np.ndarray, zoom: float, min_area_px: float, eps_px: float, limit: int = 200):
+def _contours_to_polys(mask: np.ndarray, zoom: float, min_area_px: float, eps_px: float, limit: int = 200,
+                       min_solidity: float = 0.0):
+    """External contours as page-unit polygons. ``min_solidity`` drops ring-like regions whose
+    outline would enclose far more than the region itself (polygons carry no holes)."""
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cnts = sorted(cnts, key=cv2.contourArea, reverse=True)
     out = []
     for c in cnts[:limit]:
-        if cv2.contourArea(c) < min_area_px:
+        ca = cv2.contourArea(c)
+        if ca < min_area_px:
             continue
+        if min_solidity > 0:
+            x, y, w, h = cv2.boundingRect(c)
+            tmp = np.zeros((h, w), np.uint8)
+            cv2.drawContours(tmp, [c - [x, y]], -1, 255, -1)
+            inside = np.count_nonzero((tmp > 0) & (mask[y:y + h, x:x + w] > 0))
+            if inside / max(ca, 1.0) < min_solidity:
+                continue
         a = cv2.approxPolyDP(c, eps_px, True).reshape(-1, 2)
         if len(a) >= 3:
             out.append([[round(float(x) / zoom, 2), round(float(y) / zoom, 2)] for x, y in a])
@@ -110,19 +121,24 @@ def generate(
     k = max(3, int(round(1.5 / m_per_px)) | 1)
     ink_c = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
 
-    # fill closed outlines below the obstacle size limit
-    obstacle = np.zeros_like(ink)
-    cnts, hier = cv2.findContours(ink_c, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    # fill enclosed free regions that look like equipment / buildings: small, compact and solid.
+    # Rings (e.g. between frame and plot boundary) and long strips (roads, corridors) are kept free.
+    filled = np.zeros_like(ink)
     max_px = max_obstacle_m2 / (m_per_px ** 2)
-    if hier is not None:
-        for i, c in enumerate(cnts):
-            area = cv2.contourArea(c)
-            if 0 < area <= max_px:
-                (_, _), (rw, rh), _ = cv2.minAreaRect(c)
-                if max(rw, rh) / max(1.0, min(rw, rh)) > max_obstacle_aspect:
-                    continue  # long thin enclosed strip = road / corridor, not equipment
-                cv2.drawContours(obstacle, cnts, i, 255, thickness=-1)
-    obstacle = cv2.bitwise_or(obstacle, ink_c)
+    nfree, flab, fst, _ = cv2.connectedComponentsWithStats(cv2.bitwise_not(ink_c), 4)
+    for i in range(1, nfree):
+        x, y, w, h, area = fst[i]
+        if area > max_px or area < 4 or x == 0 or y == 0 or x + w >= ink_c.shape[1] or y + h >= ink_c.shape[0]:
+            continue
+        comp = (flab[y:y + h, x:x + w] == i).astype(np.uint8)
+        cnts_i, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(max(cnts_i, key=cv2.contourArea))
+        if max(rw, rh) / max(1.0, min(rw, rh)) > max_obstacle_aspect:
+            continue  # long thin enclosed strip = road / corridor
+        if area / max(1.0, rw * rh) < 0.35:
+            continue  # ring / irregular band, not a solid footprint
+        filled[y:y + h, x:x + w][comp > 0] = 255
+    obstacle = cv2.bitwise_or(filled, ink_c)
 
     walk_bounds = None
     if model:
@@ -267,12 +283,12 @@ def generate(
     for i, p in enumerate(_contours_to_polys(keep_mask, zoom, 100, eps, 30)):
         zones.append(dict(id=f"wz{i}", kind="walkable_proposed", points=p, level=level, label="Proposed free space",
                           source="generated", confidence=0.5))
-    obst_only = cv2.bitwise_and(obstacle, cv2.bitwise_not(ink))  # filled interiors
-    obst_only = cv2.morphologyEx(obst_only, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # only genuinely enclosed outlines (equipment, buildings, bunds) become obstacle zones
+    obst_only = cv2.morphologyEx(filled, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     for i, p in enumerate(_contours_to_polys(obst_only, zoom, (25 / m_per_px ** 2), eps, 80)):
         zones.append(dict(id=f"oz{i}", kind="obstacle", points=p, level=level, label="Detected enclosed outline",
                           source="generated", confidence=0.5))
-    for i, p in enumerate(_contours_to_polys(unclassified_mask, zoom, (100 / m_per_px ** 2), eps, 20)):
+    for i, p in enumerate(_contours_to_polys(unclassified_mask, zoom, (100 / m_per_px ** 2), eps, 20, min_solidity=0.5)):
         zones.append(dict(id=f"uz{i}", kind="unclassified", points=p, level=level,
                           label="Free space not connected to locations – verify", source="generated", confidence=0.3))
     edges = net["edges"] + vis_edges

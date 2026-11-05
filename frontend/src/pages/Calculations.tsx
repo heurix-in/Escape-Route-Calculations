@@ -1,0 +1,138 @@
+import { AlertTriangle, Ban, Clock, GitBranch, History, Play, Route, Save, Users, XOctagon } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import DrawingCanvas from "../components/DrawingCanvas";
+import ResultsTable from "../components/ResultsTable";
+import { Badge, Button, Card, Field, NeedDrawing, PageHeader, Select, Stat, StatusBadge, Toggle } from "../components/ui";
+import { api } from "../lib/api";
+import { fmt, guard, useStore } from "../lib/store";
+import type { RunListItem, Settings } from "../lib/types";
+
+export default function Calculations() {
+  const st = useStore();
+  const { project, drawing, projectId, run, highlight } = st;
+  const [sc, setSc] = useState<Settings | null>(null);
+  const [closed, setClosed] = useState<string[]>([]);
+  const [unavail, setUnavail] = useState<string[]>([]);
+  const [closureMode, setClosureMode] = useState(false);
+  const [runs, setRuns] = useState<RunListItem[]>([]);
+  useEffect(() => { if (project) setSc(structuredClone(project.settings)); }, [project?.id, project?.updated_at]);
+  useEffect(() => { if (projectId && drawing) api.runs(projectId, drawing.id, "calculation").then(setRuns).catch(() => undefined); }, [projectId, drawing?.id, run?.id]);
+
+  const execute = async () => {
+    if (!projectId || !drawing || !sc) return;
+    if (st.dirty && !(await st.saveModel("Saved before calculation"))) return;
+    const r = await guard(() => api.calculate(projectId, drawing.id, { settings: sc, closed_edges: closed, unavailable_destinations: unavail }), "Escape routes calculated");
+    if (r) { st.setRun(r); st.setHighlight(undefined); }
+  };
+  const res = run?.results.find((r) => r.location_id === highlight);
+  const s = run?.summary;
+  const profiles = Object.values(project?.settings.speed_profiles || {});
+  const scenario = closed.length || unavail.length;
+  const upd = (f: (x: Settings) => void) => setSc((p) => { const n = structuredClone(p!); f(n); return n; });
+  const edgeColors = useMemo(() => Object.fromEntries((res?.critical_edges || []).map((e) => [e, "#7C3AED"])), [res]);
+
+  return (
+    <NeedDrawing>
+      <PageHeader title="Route Calculations" subtitle="Shortest valid escape routes on verified geometry, individual travel-time breakdown, alternatives, single-route dependency and closure scenarios."
+        actions={<>
+          {runs.length > 0 && (
+            <div className="flex items-center gap-1.5"><History size={14} className="text-slate-500" />
+              <select className="text-[13px] border border-slate-300 rounded-lg px-2 py-1.5" value={run?.id || ""} onChange={async (e) => { const r = await guard(() => api.run(projectId!, e.target.value)); if (r) st.setRun(r); }}>
+                {runs.map((r) => <option key={r.id} value={r.id}>{new Date(r.created_at).toLocaleString()} {r.label ? `· ${r.label}` : ""}</option>)}
+              </select>
+            </div>
+          )}
+          <Button variant="primary" icon={<Play size={14} />} onClick={execute}>{scenario ? "Run closure scenario" : "Calculate all locations"}</Button>
+        </>} />
+      {sc && (
+        <Card className="mb-4" title="Calculation basis" sub="Changes here apply to this run; save to make them project defaults"
+          actions={<Button size="sm" icon={<Save size={13} />} onClick={async () => { await guard(() => api.saveSettings(projectId!, sc), "Saved as project defaults"); st.refreshProject(); }}>Save as defaults</Button>}>
+          <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3 items-end">
+            <Field label="Optimise for"><Select value={sc.objective} onChange={(v) => upd((x) => { x.objective = v as any; })} options={[{ value: "time", label: "Minimum travel time" }, { value: "distance", label: "Shortest distance" }]} /></Field>
+            <Field label="Destination"><Select value={sc.destination_mode} onChange={(v) => upd((x) => { x.destination_mode = v as any; })} options={[{ value: "nearest", label: "Nearest valid" }, { value: "assigned", label: "User-assigned" }]} /></Field>
+            <Field label="Speed profile"><Select value={sc.conditions.profile_override || ""} onChange={(v) => upd((x) => { x.conditions.profile_override = v || null; })} options={[{ value: "", label: "Per personnel category" }, ...profiles.map((p) => ({ value: p.id, label: p.name }))]} /></Field>
+            <Field label="Criterion (s)"><input type="number" className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-[13px]" value={sc.criteria.max_travel_time_s ?? ""} onChange={(e) => upd((x) => { x.criteria.max_travel_time_s = e.target.value ? Number(e.target.value) : null; })} /></Field>
+            <Toggle checked={sc.conditions.reduced_visibility} onChange={(v) => upd((x) => { x.conditions.reduced_visibility = v; })} label="Reduced visibility" />
+            <Toggle checked={sc.delays.include_pre_movement} onChange={(v) => upd((x) => { x.delays.include_pre_movement = v; })} label="Pre-movement delays" />
+            <Toggle checked={sc.include_proposed} onChange={(v) => upd((x) => { x.include_proposed = v; })} label={<span>Use proposed geometry {sc.include_proposed && <Badge tone="warn">provisional</Badge>}</span>} />
+          </div>
+        </Card>
+      )}
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
+        <Stat label="Locations" value={s?.total_locations ?? "–"} icon={<Users size={14} />} hint={s ? `${s.total_personnel} personnel` : undefined} />
+        <Stat label="Valid routes" value={s?.valid_routes ?? "–"} tone="ok" icon={<Route size={14} />} />
+        <Stat label="No viable route" value={s?.no_route ?? "–"} tone={s?.no_route ? "bad" : "ok"} icon={<XOctagon size={14} />} />
+        <Stat label="Avg / max time" value={s ? `${fmt(s.average_time_s, 0)} / ${fmt(s.max_time_s, 0)}` : "–"} unit="s" icon={<Clock size={14} />} />
+        <Stat label="Exceeding criteria" value={s?.exceeding_criteria ?? "–"} tone={s?.exceeding_criteria ? "bad" : "ok"} icon={<AlertTriangle size={14} />} />
+        <Stat label="Single-route dependent" value={s?.single_route_dependent ?? "–"} tone={s?.single_route_dependent ? "warn" : "ok"} icon={<GitBranch size={14} />} />
+      </div>
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_420px] gap-4 mb-4">
+        <div className="relative">
+          <DrawingCanvas className="h-[560px]" tools={["select", "pan", "measure", "closure"]} defaultTool={closureMode ? "closure" : "select"}
+            closedEdges={closed} edgeColors={edgeColors}
+            onEdgeClick={(id) => setClosed((c) => c.includes(id) ? c.filter((x) => x !== id) : [...c, id])} />
+        </div>
+        <div className="space-y-4">
+          <Card title="Closure simulation" sub="Block segments or destinations and recalculate alternatives" actions={<Toggle checked={closureMode} onChange={setClosureMode} label="Pick on drawing" />}>
+            <div className="text-[12px] space-y-2">
+              <div className="flex flex-wrap gap-1">{closed.length ? closed.map((c) => <Badge key={c} tone="bad"><Ban size={10} />{c}<button onClick={() => setClosed(closed.filter((x) => x !== c))}>×</button></Badge>) : <span className="text-slate-500">No closed segments.</span>}</div>
+              <div className="flex flex-wrap gap-3">{st.model?.destinations.map((d) => (
+                <label key={d.id} className="flex items-center gap-1"><input type="checkbox" className="accent-red-600" checked={unavail.includes(d.id)} onChange={(e) => setUnavail(e.target.checked ? [...unavail, d.id] : unavail.filter((x) => x !== d.id))} />{d.name} unavailable</label>
+              ))}</div>
+              {scenario > 0 && <Button size="sm" variant="ghost" onClick={() => { setClosed([]); setUnavail([]); }}>Clear scenario</Button>}
+              {run && (run.overrides.closed_edges.length > 0 || run.overrides.unavailable_destinations.length > 0) && <p className="text-amber-700">Displayed run is a closure scenario: {[...run.overrides.closed_edges, ...run.overrides.unavailable_destinations].join(", ")}</p>}
+            </div>
+          </Card>
+          <Card title={res ? `${res.location_id} · ${res.name}` : "Route details"} sub={res ? `${res.personnel} personnel · ${res.category} · profile ${res.profile}` : "Click a location row or double-click a marker"}>
+            {!res ? <p className="text-[12px] text-slate-500">Select a result to see its segment-by-segment calculation.</p> : (
+              <div className="space-y-3 text-[12px] max-h-[420px] overflow-auto">
+                <StatusBadge status={res.status} flags={res.flags} />
+                {res.total_time_s !== undefined && (
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    {[["A Walk", res.walk_time_s], ["B Vertical", res.vertical_time_s], ["C Delays", res.additional_delay_s], ["Total", res.total_time_s]].map(([k, v]) => (
+                      <div key={k as string} className={`rounded-lg py-1.5 ${k === "Total" ? "bg-deep text-white" : "bg-slate-50"}`}><div className="text-[10px] uppercase opacity-70">{k}</div><div className="font-semibold">{fmt(v as number)} s</div></div>
+                    ))}
+                  </div>
+                )}
+                {res.destination_name && <div>To <b>{res.destination_name}</b> · {fmt(res.distance_m)} m (access leg {fmt(res.access_leg_m)} m)</div>}
+                {res.warnings.map((w, i) => <div key={i} className="text-amber-700 flex gap-1"><AlertTriangle size={12} className="shrink-0 mt-0.5" />{w}</div>)}
+                {res.segments && (
+                  <table className="tbl">
+                    <thead><tr><th>#</th><th>Segment</th><th className="text-right">m</th><th className="text-right">m/s</th><th className="text-right">s</th></tr></thead>
+                    <tbody>{res.segments.map((g) => (
+                      <tr key={g.seq}><td>{g.seq}</td><td><span className="font-mono text-[11px]">{g.edge_id}</span> <span className="text-slate-500">{g.kind}{g.rise_m ? ` Δh ${g.rise_m.toFixed(1)}` : ""}</span>{g.delay_reasons.length > 0 && <div className="text-[10px] text-amber-700">{g.delay_reasons.join("; ")}</div>}</td>
+                        <td className="num">{g.distance_m.toFixed(1)}</td><td className="num">{g.speed_mps.toFixed(2)}</td><td className="num">{g.time_s.toFixed(1)}</td></tr>
+                    ))}
+                      {res.pre_movement.map((p) => <tr key={p.label}><td></td><td>{p.label}</td><td></td><td></td><td className="num">{p.seconds.toFixed(1)}</td></tr>)}
+                    </tbody>
+                  </table>
+                )}
+                <div>
+                  <div className="font-semibold text-navy mb-1">Alternatives · {res.independent_routes >= 99 ? "≥2" : res.independent_routes} independent route(s)</div>
+                  {res.single_route_dependent && <div className="text-purple-700 mb-1">Single-route dependency – critical segment(s) {res.critical_edges.join(", ")} (purple on drawing)</div>}
+                  {res.alternatives.length ? res.alternatives.map((a) => (
+                    <div key={a.rank} className="flex justify-between border-b border-slate-100 py-0.5"><span>#{a.rank} → {a.destination_name}</span><span className="tabular-nums">{a.distance_m.toFixed(0)} m · {a.total_time_s.toFixed(0)} s · {(a.overlap_with_primary * 100).toFixed(0)}% shared</span></div>
+                  )) : <span className="text-slate-500">No alternative route.</span>}
+                </div>
+                <div>
+                  <div className="font-semibold text-navy mb-1">Destination comparison</div>
+                  {res.per_destination.map((p) => (
+                    <div key={p.destination_id} className="flex justify-between border-b border-slate-100 py-0.5"><span>{p.name}</span><span className="tabular-nums">{p.reachable ? `${p.distance_m?.toFixed(0)} m · ${p.total_time_s?.toFixed(0)} s` : "not reachable"}</span></div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </Card>
+        </div>
+      </div>
+      {run ? (
+        <Card title="Results" sub={`Run ${run.id} · ${new Date(run.created_at).toLocaleString()} · ${run.engine.name} ${run.engine.version} · model ${run.model_hash}`} className="h-[480px]">
+          <ResultsTable run={run} />
+        </Card>
+      ) : <Card><p className="text-[13px] text-slate-500">No calculation yet for this drawing. Confirm calibration, verify the network, then calculate.</p></Card>}
+      {run && run.warnings.length > 0 && (
+        <Card title="Model validation warnings" className="mt-4"><ul className="text-[12px] text-amber-800 space-y-0.5">{run.warnings.map((w, i) => <li key={i}>• {w}</li>)}</ul></Card>
+      )}
+    </NeedDrawing>
+  );
+}

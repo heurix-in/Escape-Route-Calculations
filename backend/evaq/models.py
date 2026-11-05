@@ -290,7 +290,7 @@ class Settings(BaseModel):
     respect_direction: bool = True
     snap_tolerance_m: float = 10.0
     alternatives_k: int = 3
-    heat_bands: list[HeatBand] = Field(default_factory=default_heat_bands)
+    heat_bands: list[HeatBand] = Field(default_factory=default_heat_bands, min_length=1)
     heat_step_m: float = 2.0
     diff_colors: DiffColors = Field(default_factory=DiffColors)
     congestion: CongestionSettings = Field(default_factory=CongestionSettings)

@@ -1,0 +1,81 @@
+import type { CalcRun, Drawing, DrawingModel, Heatmap, Project, ProjectInfo, RouteResult, RunListItem, Settings } from "./types";
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public code?: string) { super(message); }
+}
+
+async function req<T>(method: string, url: string, body?: unknown, isForm = false): Promise<T> {
+  const init: RequestInit = { method, headers: {} };
+  if (body !== undefined) {
+    if (isForm) init.body = body as FormData;
+    else { init.body = JSON.stringify(body); (init.headers as Record<string, string>)["Content-Type"] = "application/json"; }
+  }
+  const r = await fetch(url, init);
+  if (!r.ok) {
+    let msg = r.statusText, code;
+    try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); code = j.code; } catch { /* ignore */ }
+    throw new ApiError(r.status, msg, code);
+  }
+  const ct = r.headers.get("content-type") || "";
+  return (ct.includes("json") ? r.json() : (r.blob() as unknown)) as Promise<T>;
+}
+
+const P = (pid: string) => `/api/projects/${pid}`;
+const D = (pid: string, did: string) => `${P(pid)}/drawings/${did}`;
+
+export const api = {
+  health: () => req<any>("GET", "/api/health"),
+  dashboard: () => req<any>("GET", "/api/dashboard"),
+  demo: () => req<any>("POST", "/api/demo"),
+  projects: () => req<Project[]>("GET", "/api/projects"),
+  project: (pid: string) => req<Project>("GET", P(pid)),
+  createProject: (info: Partial<ProjectInfo>) => req<Project>("POST", "/api/projects", info),
+  updateProject: (pid: string, info: ProjectInfo) => req<Project>("PUT", P(pid), info),
+  deleteProject: (pid: string) => req("DELETE", P(pid)),
+  settings: (pid: string) => req<Settings>("GET", `${P(pid)}/settings`),
+  saveSettings: (pid: string, s: Settings) => req<Settings>("PUT", `${P(pid)}/settings`, s),
+  audit: (pid: string) => req<any[]>("GET", `${P(pid)}/audit`),
+
+  upload: (pid: string, file: File, revision_label: string, clone_from?: string, notes = "") => {
+    const f = new FormData();
+    f.append("file", file); f.append("revision_label", revision_label); f.append("notes", notes);
+    if (clone_from) f.append("clone_from", clone_from);
+    return req<{ drawing: Drawing; alignment: any }>("POST", `${P(pid)}/drawings`, f, true);
+  },
+  drawing: (pid: string, did: string) => req<{ drawing: Drawing; analysis: any }>("GET", D(pid, did)),
+  patchDrawing: (pid: string, did: string, body: any) => req<Drawing>("PATCH", D(pid, did), body),
+  deleteDrawing: (pid: string, did: string) => req("DELETE", D(pid, did)),
+  pdfUrl: (pid: string, did: string) => `${D(pid, did)}/pdf`,
+  pngUrl: (pid: string, did: string, dpi = 100, page?: number) => `${D(pid, did)}/page.png?dpi=${dpi}${page !== undefined ? `&page=${page}` : ""}`,
+  model: (pid: string, did: string) => req<{ model: DrawingModel; version: number }>("GET", `${D(pid, did)}/model`),
+  saveModel: (pid: string, did: string, model: DrawingModel, version?: number, note = "") =>
+    req<{ version: number }>("PUT", `${D(pid, did)}/model`, { model, version, note }),
+  calibrate: (pid: string, did: string, body: any) => req<any>("POST", `${D(pid, did)}/calibration`, body),
+  approve: (pid: string, did: string) => req<any>("POST", `${D(pid, did)}/approve`),
+
+  detectGreen: (pid: string, did: string, body: any) => req<any>("POST", `${D(pid, did)}/interpret/green-routes`, body),
+  generateWalkable: (pid: string, did: string, body: any) => req<any>("POST", `${D(pid, did)}/interpret/walkable`, body),
+  features: (pid: string, did: string) => req<any>("POST", `${D(pid, did)}/interpret/features`),
+  importLocations: (pid: string, did: string, file: File, coord_units: string, replace: boolean) => {
+    const f = new FormData();
+    f.append("file", file); f.append("coord_units", coord_units); f.append("replace", String(replace));
+    return req<any>("POST", `${D(pid, did)}/locations/import`, f, true);
+  },
+
+  calculate: (pid: string, did: string, body: any = {}) => req<CalcRun>("POST", `${D(pid, did)}/calculate`, body),
+  routeFromPoint: (pid: string, did: string, body: any) => req<RouteResult>("POST", `${D(pid, did)}/route-from-point`, body),
+  heatmap: (pid: string, did: string, body: any = {}) => req<Heatmap>("POST", `${D(pid, did)}/heatmap`, body),
+  simulate: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/simulate`, body),
+  runs: (pid: string, drawing_id?: string, kind?: string) =>
+    req<RunListItem[]>("GET", `${P(pid)}/runs?${drawing_id ? `drawing_id=${drawing_id}&` : ""}${kind ? `kind=${kind}` : ""}`),
+  run: (pid: string, rid: string) => req<any>("GET", `${P(pid)}/runs/${rid}`),
+
+  compare: (pid: string, base_id: string, revised_id: string) => req<any>("POST", `${P(pid)}/compare`, { base_id, revised_id }),
+  comparisons: (pid: string) => req<any[]>("GET", `${P(pid)}/comparisons`),
+  comparison: (pid: string, cid: string) => req<any>("GET", `${P(pid)}/comparisons/${cid}`),
+  overlayUrl: (pid: string, cid: string) => `${P(pid)}/comparisons/${cid}/overlay.png`,
+  reportUrl: (pid: string, kind: "pdf" | "xlsx" | "csv", q: Record<string, string | undefined>) => {
+    const qs = Object.entries(q).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join("&");
+    return `${P(pid)}/reports/${kind}${qs ? `?${qs}` : ""}`;
+  },
+};

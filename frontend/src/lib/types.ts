@@ -1,0 +1,105 @@
+export type Status = "confirmed" | "proposed" | "rejected";
+export type NodeType = "junction" | "door" | "exit" | "stair_landing" | "ladder_landing" | "access" | "gate";
+export type EdgeKind =
+  | "walkway" | "corridor" | "platform" | "road" | "exit_route" | "door_passage" | "ramp" | "stair" | "ladder";
+export type ZoneKind = "walkable_confirmed" | "walkable_proposed" | "restricted" | "obstacle" | "unclassified";
+export type DestCategory = "primary_muster" | "secondary_muster" | "temporary_refuge" | "safe_area" | "assembly_area";
+
+export interface Level { id: string; name: string; elevation_m: number }
+export interface Node {
+  id: string; x: number; y: number; level: string; type: NodeType; status: Status; source: string;
+  confidence: number; width_m?: number | null; delay_s: number; label: string; needs_review: boolean;
+}
+export interface Edge {
+  id: string; a: string; b: string; kind: EdgeKind; directed: boolean; status: Status; source: string;
+  confidence: number; points: number[][]; width_m?: number | null; length_override_m?: number | null;
+  rise_m?: number | null; speed_factor: number; delay_s: number; closed: boolean; label: string; needs_review: boolean;
+}
+export interface Zone { id: string; kind: ZoneKind; points: number[][]; level: string; label: string; source: string; confidence: number }
+export interface Location {
+  id: string; name: string; x: number; y: number; level: string; personnel: number; category: string;
+  assigned_destination?: string | null; start_delay_s: number; notes: string;
+}
+export interface Destination {
+  id: string; name: string; x: number; y: number; level: string; category: DestCategory; capacity?: number | null;
+  available: boolean; accessible: boolean; notes: string;
+}
+export interface DrawingModel {
+  levels: Level[]; nodes: Node[]; edges: Edge[]; zones: Zone[]; locations: Location[]; destinations: Destination[];
+}
+export interface Calibration {
+  status: "uncalibrated" | "suggested" | "confirmed"; metres_per_unit?: number | null; method?: string | null;
+  scale_ratio?: number | null; units: string; confidence: string; p1?: number[] | null; p2?: number[] | null;
+  known_distance_m?: number | null; measured_units?: number | null; note: string; confirmed_at?: string | null;
+}
+export interface PageInfo {
+  index: number; width: number; height: number; rotation: number; vector_count: number; text_count: number;
+  image_count: number; green_vector_count: number; is_raster: boolean;
+}
+export interface Drawing {
+  id: string; project_id: string; filename: string; revision_label: string; parent_id?: string | null;
+  status: "draft" | "approved" | "superseded"; uploaded_at: string; page_index: number; pages: PageInfo[];
+  meta: { title: string; drawing_number: string; revision_text: string; scale_text: string; paper_size: string; producer: string };
+  calibration: Calibration; calibration_candidates: any[]; model_version: number; approved_at?: string | null; notes: string;
+}
+export interface SpeedProfile {
+  id: string; name: string; horizontal: number; stair_up: number | null; stair_down: number | null;
+  ladder: number | null; ramp: number | null;
+}
+export interface HeatBand { max_s: number | null; color: string; label: string }
+export interface Settings {
+  speed_profiles: Record<string, SpeedProfile>;
+  conditions: { profile_override: string | null; reduced_visibility: boolean; visibility_factor: number };
+  delays: {
+    reaction_s: number; alarm_recognition_s: number; decision_s: number; ppe_s: number; door_opening_s: number;
+    local_congestion_s: number; other_s: number; other_label: string; include_pre_movement: boolean;
+  };
+  criteria: { max_travel_time_s: number | null; max_distance_m: number | null; basis: string };
+  objective: "time" | "distance"; destination_mode: "nearest" | "assigned"; include_proposed: boolean;
+  respect_direction: boolean; snap_tolerance_m: number; alternatives_k: number; heat_bands: HeatBand[];
+  heat_step_m: number; diff_colors: { added: string; removed: string; modified: string; unchanged: string };
+  congestion: Record<string, number | boolean>;
+}
+export interface ProjectInfo {
+  name: string; facility: string; client: string; location: string; project_number: string; engineer: string; description: string;
+}
+export interface Project {
+  id: string; info: ProjectInfo; created_at: string; updated_at: string; settings: Settings; active_drawing_id?: string | null;
+  drawings?: Drawing[];
+}
+export interface Segment {
+  seq: number; edge_id: string; kind: string; label: string; from_node: string; to_node: string; distance_m: number;
+  plan_length_m: number; rise_m: number; speed_mps: number; walk_time_s: number; vertical_time_s: number;
+  delay_s: number; delay_reasons: string[]; provisional: boolean; time_s: number;
+}
+export interface Alternative {
+  rank: number; destination_id: string; destination_name: string; distance_m: number; travel_time_s: number;
+  total_time_s: number; overlap_with_primary: number; edge_ids: string[]; path_coords: number[][]; provisional: boolean;
+}
+export interface RouteResult {
+  location_id: string; name: string; personnel: number; category: string; level: string; profile: string;
+  start_xy: number[]; status: string; flags: string[]; warnings: string[];
+  destination_id?: string; destination_name?: string; destination_xy?: number[]; distance_m?: number;
+  walk_time_s?: number; vertical_time_s?: number; route_delay_s?: number; pre_movement_s?: number;
+  additional_delay_s?: number; travel_time_s?: number; total_time_s?: number; segments?: Segment[];
+  path_coords?: number[][]; edge_ids?: string[]; access_leg_m?: number; alternatives: Alternative[];
+  per_destination: { destination_id: string; name: string; category: string; reachable: boolean; distance_m?: number; travel_time_s?: number; total_time_s?: number }[];
+  independent_routes: number; single_route_dependent: boolean; critical_edges: string[];
+  pre_movement: { label: string; seconds: number }[];
+}
+export interface RunSummary {
+  total_locations: number; total_personnel: number; total_destinations: number; available_destinations: number;
+  valid_routes: number; no_route: number; average_time_s: number | null; max_time_s: number | null;
+  max_distance_m: number | null; exceeding_criteria: number; single_route_dependent: number; provisional: number;
+  personnel_without_route: number;
+}
+export interface CalcRun {
+  id: string; kind: "calculation"; label: string; created_at: string; engine: { name: string; version: string };
+  drawing: any; model_hash: string; calibration: Calibration; settings: Settings;
+  overrides: { closed_edges: string[]; closed_nodes: string[]; unavailable_destinations: string[] };
+  network: { nodes: number; segments_used: number; segments_excluded: Record<string, string>; proposed_segments_used: string[] };
+  warnings: string[]; assumptions: string[]; summary: RunSummary; results: RouteResult[];
+}
+export interface HeatSegment { edge_id: string; level: string; points: number[][]; values: (number | null)[]; directed: boolean; provisional: boolean }
+export interface Heatmap { category: string; bands: HeatBand[]; segments: HeatSegment[]; max_s: number | null; unreachable_samples: number; warnings: string[] }
+export interface RunListItem { id: string; kind: string; created_at: string; drawing: any; summary: any; label: string; overrides: any }
