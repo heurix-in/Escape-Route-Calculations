@@ -22,6 +22,19 @@ crowd density (and so walking speed) is re-evaluated. Density is evaluated
 over whole *links* – chains of segments joined at plain pass-through nodes
 with the same kind and width – not over individual drawing segments.
 
+Queue space (open items pass): a person who has finished a link and waits
+to enter the next one still stands on the link they came from. Each link can
+hold at most ``floor(length × effective width × jam density)`` persons (at
+least one). A person may enter a link only while it has room at the moment of
+entry; otherwise they wait at the end of their own link, which in turn fills
+up and blocks the junction behind it (spill-back). Space freed by a person
+leaving a link becomes available at the exact time they leave, so the
+time-step and segment-split independence of the Phase 1 timing is kept. The
+density used for walking speed is unchanged (persons walking on the link),
+so results are identical to the earlier model whenever no link fills up.
+Storage is counted per direction of travel; counter-flow on the same walkway
+is not combined.
+
 Everybody is accounted for: persons without a viable route are reported as
 stranded, and a total clearance time is only given when everybody reached a
 destination.
@@ -33,6 +46,7 @@ Outputs distinguish:
 """
 from __future__ import annotations
 
+import bisect
 import heapq
 import math
 from collections import defaultdict
@@ -129,7 +143,7 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                               dwell=c.delay_s))
         for _ in range(loc.personnel):
             persons.append(dict(loc=loc.id, route=route, idx=0, s=0.0, state="ready", clock=start, arrival=None,
-                                dest=r["destination_id"], ready_since=start))
+                                dest=r["destination_id"], ready_since=start, on=None))
 
     # ---- links: chains of arcs through plain pass-through nodes -------------
     link_of = _build_links(G, arcs, nodes)
@@ -158,7 +172,20 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     next_free_door: dict[str, float] = defaultdict(lambda: -INF)
     door_cap = {a["door"]: a["door_capacity_pps"] for a in arcs.values() if a["door"]}
     on_link: dict[tuple, int] = defaultdict(int)
-    stats = {lk: dict(max_queue=0, wait_ps=0.0, entered=0, entries=[]) for lk in links}
+    stats = {lk: dict(max_queue=0, wait_ps=0.0, entered=0, entries=[], max_occ=0, space_blocked=0, space_wait_ps=0.0,
+                      first_full=None, full_until=None, max_waiting_end=0) for lk in links}
+    # ---- queue space: storage per link, occupancy and known release times ----
+    storage: dict[tuple, float] = {}
+    for lk, L in links.items():
+        a0 = arcs[L["first"]]
+        if a0["connector"] or not cs.model_queue_space or cs.jam_density_ppm2 <= 0:
+            storage[lk] = INF
+        else:
+            storage[lk] = max(1, math.floor(L["length_m"] * L["eff_width_m"] * cs.jam_density_ppm2 + 1e-9))
+        L["storage"] = storage[lk]
+    occ: dict[tuple, int] = defaultdict(int)  # persons on the link (walking or waiting at its end) or reserved
+    rel: dict[tuple, list] = defaultdict(list)  # sorted known times at which occupants leave the link
+    blocked: dict[tuple, list] = defaultdict(list)  # persons waiting for space on a link (FIFO)
     t = 0.0
     active = list(range(len(persons)))
     arrivals_all: list[float] = []
@@ -166,6 +193,13 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     while active and t < cs.max_time_s - 1e-9:
         t_end = min(t + dt, cs.max_time_s)
         dens = dict(on_link)  # density snapshot at the start of the step
+        # releases that have happened: free the space for good
+        for lk in list(rel):
+            r = rel[lk]
+            k = bisect.bisect_right(r, t + 1e-12)
+            if k:
+                occ[lk] -= k
+                del r[:k]
         heap = []
         for i in active:
             heap.append((persons[i]["clock"], seq, i))
@@ -173,6 +207,18 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
         heapq.heapify(heap)
         still: list[int] = []
         waiting: dict[tuple, int] = defaultdict(int)
+        blocked.clear()
+
+        def release(lk, when):
+            """An occupant leaves link ``lk`` at ``when``: record it and let people blocked on it try again."""
+            nonlocal seq
+            if lk is None or math.isinf(storage[lk]):
+                return
+            bisect.insort(rel[lk], when)
+            for j in blocked.pop(lk, []):
+                heapq.heappush(heap, (persons[j]["clock"], seq, j))
+                seq += 1
+
         while heap:
             c, _, i = heapq.heappop(heap)
             p = persons[i]
@@ -190,6 +236,20 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                 dn = seg["door"]
                 if dn:
                     e = max(e, next_free_door[dn])
+                e_flow = e
+                tgt = seg["link"] if seg["entry"] else None
+                if tgt is not None and not math.isinf(storage[tgt]):
+                    need = occ[tgt] - int(storage[tgt]) + 1  # releases needed before entry
+                    if need > 0:
+                        r = rel[tgt]
+                        if len(r) < need:
+                            # the link is full and nobody on it has a known leaving time yet
+                            blocked[tgt].append(i)
+                            st = stats[tgt]
+                            if st["first_full"] is None:
+                                st["first_full"] = c
+                            continue
+                        e = max(e, r[need - 1])
                 if e >= t_end - 1e-12:
                     waiting[seg["link"]] += 1
                     still.append(i)
@@ -203,6 +263,23 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                     st["entered"] += 1
                     st["wait_ps"] += e - p["ready_since"]
                     st["entries"].append(e)
+                    if e > e_flow + 1e-9:
+                        st["space_blocked"] += 1
+                        st["space_wait_ps"] += e - e_flow
+                        if st["first_full"] is None:
+                            st["first_full"] = e_flow
+                        st["full_until"] = max(st["full_until"] or e, e)
+                    # leave the previous link at the moment of entry
+                    if p["on"] is not None:
+                        release(p["on"], e)
+                    if tgt is not None and not math.isinf(storage[tgt]):
+                        r = rel[tgt]
+                        here = occ[tgt] - bisect.bisect_right(r, e + 1e-12) + 1
+                        st["max_occ"] = max(st["max_occ"], here)
+                        occ[tgt] += 1
+                        p["on"] = tgt
+                    else:
+                        p["on"] = None
                 p["state"] = "moving"
                 p["s"] = 0.0
                 p["clock"] = e
@@ -228,6 +305,9 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                     p["state"] = "done"
                     p["arrival"] = done
                     arrivals_all.append(done)
+                    if p["on"] is not None:
+                        release(p["on"], tf)
+                        p["on"] = None
                     continue
                 p["state"] = "ready"
                 p["clock"] = done
@@ -238,8 +318,20 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                 p["s"] += v * (t_end - c)
                 p["clock"] = t_end
                 still.append(i)
+        for lk, lst in blocked.items():
+            waiting[lk] += len(lst)
+            still.extend(lst)
+        blocked.clear()
         for lk, n in waiting.items():
             stats[lk]["max_queue"] = max(stats[lk]["max_queue"], n)
+        # persons standing at the end of each link waiting to move on (physical queue on that link)
+        at_end: dict[tuple, int] = defaultdict(int)
+        for i in still:
+            q = persons[i]
+            if q["state"] == "ready" and q["on"] is not None:
+                at_end[q["on"]] += 1
+        for lk, n in at_end.items():
+            stats[lk]["max_waiting_end"] = max(stats[lk]["max_waiting_end"], n)
         active = [i for i in still if persons[i]["state"] != "done"]
         t = t_end
 
@@ -291,6 +383,17 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
             mean_wait_s=round(st["wait_ps"] / st["entered"], 1), peak_flow_pps=round(peak, 2),
             min_passage_time_s=round(st["entered"] / cap, 1) if cap and not math.isinf(cap) else None,
             queue_formed=st["max_queue"] > 0 or st["wait_ps"] > 1e-6,
+            storage_persons=None if math.isinf(storage[lk]) else int(storage[lk]),
+            max_occupancy=st["max_occ"],
+            max_queue_on_link=st["max_waiting_end"],
+            max_queue_length_m=(round(st["max_waiting_end"] / (L["eff_width_m"] * cs.jam_density_ppm2), 1)
+                                if cs.jam_density_ppm2 > 0 and not math.isinf(storage[lk]) else None),
+            full=st["space_blocked"] > 0 or st["first_full"] is not None,
+            space_blocked_persons=st["space_blocked"],
+            space_wait_person_s=round(st["space_wait_ps"], 1),
+            full_from_s=round(st["first_full"], 1) if st["first_full"] is not None else None,
+            full_until_s=round(st["full_until"], 1) if st["full_until"] is not None else None,
+            blocks_junction=(L["first"][0] if (st["space_blocked"] > 0 or st["first_full"] is not None) else None),
         ))
     bottlenecks.sort(key=lambda b: -b["total_wait_person_s"])
 
@@ -327,6 +430,15 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     if unfinished:
         warnings.append(f"{unfinished} persons had not reached a destination within {cs.max_time_s:g} s – "
                         "evacuation is INCOMPLETE")
+    spill = [b for b in bottlenecks if b.get("full")]
+    if spill:
+        warnings.append("Queue spill-back: " + "; ".join(
+            f"segment {b['edge_id']} filled up (holds {b['storage_persons']} persons) and held back "
+            f"{b['space_blocked_persons']} persons for {b['space_wait_person_s']:g} person-s at its entry"
+            for b in spill[:5]) + ("; …" if len(spill) > 5 else ""))
+    if unfinished and spill:
+        warnings.append("Some persons did not finish while segments were full – check for gridlock where queues "
+                        "block each other")
     for d in dest_report:
         if d["over_capacity"]:
             warnings.append(f"Destination '{d['name']}' receives {max(d['persons'], d['assigned'])} persons > capacity {d['capacity']}")
@@ -336,7 +448,8 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     if provisional:
         status = "PROVISIONAL · " + status
     return dict(
-        model="mesoscopic hydraulic flow model (speed–density, specific-flow capacity, FIFO queues)",
+        model=("mesoscopic hydraulic flow model (speed–density, specific-flow capacity, FIFO queues"
+               + (", queue space and spill-back)" if cs.model_queue_space else ")")),
         engine_timing="exact per-person clocks; density re-evaluated every time step",
         parameters=cs.model_dump(),
         population=population,

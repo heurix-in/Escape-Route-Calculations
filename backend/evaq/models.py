@@ -396,6 +396,11 @@ class CongestionSettings(BaseModel):
     ladder_flow_pps: float = 0.2  # persons / s per ladder
     stagger_interval_s: float = 0.0  # 0 = simultaneous start
     include_pre_movement: bool = False
+    # Queue space (open items): people waiting to enter the next segment stand on the segment they
+    # came from. A link holds at most floor(length x effective width x jam density) persons (at least 1);
+    # when it is full, people upstream cannot enter it and wait at the end of their own link (spill-back).
+    model_queue_space: bool = True
+    jam_density_ppm2: float = 3.8  # persons / m2 at standstill (speed-density line reaches 0 at 1/0.266 = 3.76)
 
 
 class Conditions(BaseModel):

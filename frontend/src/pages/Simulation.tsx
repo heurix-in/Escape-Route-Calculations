@@ -105,9 +105,9 @@ export default function Simulation() {
           </Card>
           <Card title="Bottlenecks" sub="Ranked by total waiting time" pad={false}>
             <table className="tbl">
-              <thead><tr><th>Segment</th><th>Type</th><th className="text-right">We m</th><th className="text-right">Cap. p/s</th><th className="text-right">Persons</th><th className="text-right">Max queue</th><th className="text-right">Mean wait s</th></tr></thead>
+              <thead><tr><th>Segment</th><th>Type</th><th className="text-right">We m</th><th className="text-right">Cap. p/s</th><th className="text-right">Persons</th><th className="text-right">Max queue</th><th className="text-right">Holds / max on it</th><th className="text-right">Queue on it m</th><th className="text-right">Mean wait s</th></tr></thead>
               <tbody>{sim.bottlenecks.slice(0, 20).map((b: any, i: number) => (
-                <tr key={i}><td className="font-mono text-[11px]">{b.edge_id}{b.door && <Badge className="ml-1">door {b.door}</Badge>}</td><td>{b.kind}</td><td className="num">{b.effective_width_m}</td><td className="num">{fmt(b.capacity_pps, 2)}</td><td className="num">{b.persons}</td><td className="num">{b.max_queue}</td><td className="num">{b.queue_formed ? <Badge tone={b.mean_wait_s > 20 ? "bad" : "warn"}>{b.mean_wait_s}</Badge> : b.mean_wait_s}</td></tr>
+                <tr key={i}><td className="font-mono text-[11px]">{b.edge_id}{b.door && <Badge className="ml-1">door {b.door}</Badge>}</td><td>{b.kind}</td><td className="num">{b.effective_width_m}</td><td className="num">{fmt(b.capacity_pps, 2)}</td><td className="num">{b.persons}</td><td className="num">{b.max_queue}</td><td className="num">{b.storage_persons ?? "–"} / {b.max_occupancy ?? "–"}{b.full && <Badge tone="bad" className="ml-1">full{b.blocks_junction ? ` – blocks ${b.blocks_junction}` : ""}</Badge>}</td><td className="num">{fmt(b.max_queue_length_m, 1)}</td><td className="num">{b.queue_formed ? <Badge tone={b.mean_wait_s > 20 ? "bad" : "warn"}>{b.mean_wait_s}</Badge> : b.mean_wait_s}</td></tr>
               ))}</tbody>
             </table>
             {sim.warnings.length > 0 && <ul className="p-3 text-[12px] text-amber-800">{sim.warnings.map((w: string, i: number) => <li key={i}>• {w}</li>)}</ul>}
