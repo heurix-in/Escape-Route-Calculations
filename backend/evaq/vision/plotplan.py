@@ -163,6 +163,40 @@ def sheet_exclusions(page, shapes: list[dict], texts: list[dict]) -> list:
     return out
 
 
+def group_words(texts: list[dict]) -> list[dict]:
+    """Join OCR words that sit on one line next to each other into phrases ('UNIT-200' 'DEHYDRATION')."""
+    items = sorted(texts, key=lambda t: (round((t["bbox"][1] + t["bbox"][3]) / 2 / 4), t["bbox"][0]))
+    out: list[dict] = []
+    for t in items:
+        x0, y0, x1, y1 = t["bbox"]
+        h = max(1.0, y1 - y0)
+        if out:
+            o = out[-1]
+            ox0, oy0, ox1, oy1 = o["bbox"]
+            same_line = abs((y0 + y1) / 2 - (oy0 + oy1) / 2) < 0.5 * h
+            if same_line and 0 <= x0 - ox1 < 1.2 * h:
+                o["text"] = o["text"] + " " + t["text"]
+                o["bbox"] = [min(ox0, x0), min(oy0, y0), max(ox1, x1), max(oy1, y1)]
+                continue
+        out.append(dict(t, bbox=list(t["bbox"])))
+    return out
+
+
+def raster_sheet_exclusions(page, texts: list[dict]) -> list:
+    """Title block / legend on a scan: the column at the right (or band at the bottom) holding sheet words."""
+    W, H = page.rect.width, page.rect.height
+    right = [t for t in texts if SHEET_RE.search(t["text"]) and t["bbox"][0] > 0.7 * W]
+    out = []
+    if right:
+        x0 = min(t["bbox"][0] for t in right) - 15
+        out.append(box(x0, 0, W, H))
+    bottom = [t for t in texts if SHEET_RE.search(t["text"]) and t["bbox"][1] > 0.8 * H and t["bbox"][0] <= 0.7 * W]
+    if bottom:
+        y0 = min(t["bbox"][1] for t in bottom) - 15
+        out.append(box(0, y0, W, H))
+    return out
+
+
 def _tc(t) -> tuple[float, float]:
     x0, y0, x1, y1 = t["bbox"]
     return ((x0 + x1) / 2, (y0 + y1) / 2)
@@ -631,8 +665,22 @@ def suggest_points(classes: dict, texts: list[dict], excl: list, mpu: float, gre
             locs.append(dict(x=b["poly"].centroid.x, y=b["poly"].centroid.y, name=b["label"], confidence=0.55,
                              reason="occupied building – door not marked, exit placed on the side nearest a route", building=True,
                              poly=b["poly"]))
-    if from_labels:
-        # no outlines to work from (scanned sheet): use the area / building labels themselves
+    if from_labels and route_ends:
+        # scanned sheet with drawn escape routes: every route start is a start point, named after the
+        # nearest area / building label
+        names = [t for t in lab if len(t["text"].strip()) <= 50 and not MUSTER_RE.search(t["text"])
+                 and (AREA_RE.search(t["text"]) or BUILDING_RE.search(t["text"]))]
+        for q in route_ends:
+            if any(math.dist(q, (d["x"], d["y"])) * mpu < 30 for d in dests):
+                continue
+            near = min(names, key=lambda t: math.dist(_tc(t), q), default=None)
+            dist_m = math.dist(_tc(near), q) * mpu if near else None
+            nm = near["text"].strip() if near is not None and dist_m <= 150 else "Escape route start"
+            locs.append(dict(x=q[0], y=q[1], name=nm, confidence=0.6 if nm != "Escape route start" else 0.45,
+                             reason="start of a drawn escape route" + (f", nearest label '{nm}' {dist_m:.0f} m away"
+                                                                       if nm != "Escape route start" else "")))
+    elif from_labels:
+        # no outlines and no drawn routes (scanned sheet): use the area / building labels themselves
         for t in lab:
             txt = t["text"].strip()
             if len(txt) > 40 or MUSTER_RE.search(txt) or not (AREA_RE.search(txt) or BUILDING_RE.search(txt)):
@@ -904,7 +952,11 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
 
     W, H = page.rect.width, page.rect.height
     vec = read_vector(page) if not is_raster else dict(segs=[], shapes=[])
-    excl = sheet_exclusions(page, vec["shapes"], texts)
+    if is_raster:
+        texts = group_words(texts)
+        excl = raster_sheet_exclusions(page, texts)
+    else:
+        excl = sheet_exclusions(page, vec["shapes"], texts)
     # 1. escape routes drawn in green
     if is_raster:
         g = green_routes.detect_raster_lines(page, dpi=dpi, texts=texts)
