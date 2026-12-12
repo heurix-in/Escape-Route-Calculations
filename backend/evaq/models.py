@@ -405,5 +405,7 @@ class Drawing(BaseModel):
                           "any later change clears it and results are PROVISIONAL again")
     verified_at: Optional[str] = None
     verified_note: str = ""
+    drawing_read: Optional[dict] = Field(
+        None, description="Summary and scale cross-check of the last automatic plot plan reading (Phase 2)")
     approved_at: Optional[str] = None
     notes: str = ""

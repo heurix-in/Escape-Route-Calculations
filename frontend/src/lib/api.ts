@@ -1,4 +1,4 @@
-import type { CalcRun, Drawing, DrawingModel, Heatmap, Project, ProjectInfo, RouteResult, RunListItem, Settings } from "./types";
+import type { BulkRequest, CalcRun, Verification, Drawing, DrawingModel, Heatmap, Project, ProjectInfo, RouteResult, RunListItem, Settings } from "./types";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code?: string) { super(message); }
@@ -56,6 +56,12 @@ export const api = {
   detectGreen: (pid: string, did: string, body: any) => req<any>("POST", `${D(pid, did)}/interpret/green-routes`, body),
   generateWalkable: (pid: string, did: string, body: any) => req<any>("POST", `${D(pid, did)}/interpret/walkable`, body),
   features: (pid: string, did: string) => req<any>("POST", `${D(pid, did)}/interpret/features`),
+  readPlotPlan: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/interpret/auto`, { apply: true, ...body }),
+  connectPoints: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/interpret/connect`, body),
+  verification: (pid: string, did: string) => req<Verification>("GET", `${D(pid, did)}/verification`),
+  bulkReview: (pid: string, did: string, body: BulkRequest) => req<{ changed: any; version: number }>("POST", `${D(pid, did)}/verification/bulk`, body),
+  verifyDrawing: (pid: string, did: string, body: { note: string; acknowledge_review_items: boolean; version?: number }) =>
+    req<any>("POST", `${D(pid, did)}/verification/verify`, body),
   importLocations: (pid: string, did: string, file: File, coord_units: string, replace: boolean) => {
     const f = new FormData();
     f.append("file", file); f.append("coord_units", coord_units); f.append("replace", String(replace));

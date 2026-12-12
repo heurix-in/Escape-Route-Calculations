@@ -1,5 +1,6 @@
 import { AlertTriangle, Ban, Clock, GitBranch, History, Play, Route, Save, Users, XOctagon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import DrawingCanvas from "../components/DrawingCanvas";
 import ResultsTable from "../components/ResultsTable";
 import { Badge, Button, Card, Field, NeedDrawing, PageHeader, Select, Stat, StatusBadge, Toggle } from "../components/ui";
@@ -44,6 +45,13 @@ export default function Calculations() {
           )}
           <Button variant="primary" icon={<Play size={14} />} onClick={execute}>{scenario ? "Run closure scenario" : "Calculate all locations"}</Button>
         </>} />
+      {run?.drawing_check?.status === "not_checked" && (
+        <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] text-amber-900 flex items-center gap-2">
+          <AlertTriangle size={16} className="shrink-0" />
+          <span>These results are PROVISIONAL: the route network was read automatically and the drawing check is not complete for model version {run.drawing_check.model_version}.</span>
+          <Link to="/verification" className="ml-auto underline font-medium whitespace-nowrap">Open Drawing Check</Link>
+        </div>
+      )}
       {sc && (
         <Card className="mb-4" title="Calculation basis" sub="Changes here apply to this run; save to make them project defaults"
           actions={<Button size="sm" icon={<Save size={13} />} onClick={async () => { await guard(() => api.saveSettings(projectId!, sc), "Saved as project defaults"); st.refreshProject(); }}>Save as defaults</Button>}>

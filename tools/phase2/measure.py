@@ -133,10 +133,11 @@ def measure(pdf: str, truth_path: str, mode: str = "auto", placement: str = "tru
                 best = min(sugg[kind], key=lambda s: math.dist((s["x"], s["y"]), t[key]), default=None)
                 if best is not None and math.dist((best["x"], best["y"]), t[key]) <= tol_u:
                     loc_match[t["id"]] = best["id"]
-        for l in model["locations"] + model["destinations"]:
-            if l.get("status") == "proposed":
-                l["status"] = "confirmed"
-        steps.append("bulk-confirm suggested start and muster points")
+        if not have_auto:
+            for l in model["locations"] + model["destinations"]:
+                if l.get("status") == "proposed":
+                    l["status"] = "confirmed"
+            steps.append("bulk-confirm suggested start and muster points")
         missing = [t for t in T["starts"] if t["id"] not in loc_match]
         missing_m = [t for t in T["musters"] if t["id"] not in loc_match]
         for t in missing:
@@ -156,10 +157,23 @@ def measure(pdf: str, truth_path: str, mode: str = "auto", placement: str = "tru
     if have_auto and hand_placed:
         c.post(f"/api/projects/{pid}/drawings/{did}/interpret/connect", json={}).raise_for_status()
         steps.append("join start and muster points to the routes (one button)")
+    check = None
+    if have_auto and any(getattr(rt, "path", "").endswith("/verification/verify") for rt in c.app.routes):
+        # --- drawing check: accept everything proposed in one action, look at the flagged items, sign off
+        c.post(f"/api/projects/{pid}/drawings/{did}/verification/bulk", json=dict(action="accept")).raise_for_status()
+        steps.append("accept all proposed items (one bulk action)")
+        v = c.get(f"/api/projects/{pid}/drawings/{did}/verification").json()
+        check = dict(issue_counts=v["issue_counts"], kinds=sorted({i["kind"] for i in v["issues"]}))
+        r = c.post(f"/api/projects/{pid}/drawings/{did}/verification/verify",
+                   json=dict(note="measurement run: flagged items looked at", acknowledge_review_items=True))
+        r.raise_for_status()
+        steps.append(f"look at {v['issue_counts']['review']} flagged item(s) and mark the drawing checked")
+        settings = c.get(f"/api/projects/{pid}/settings").json()
+    else:
+        # --- calculate (proposed geometry allowed: results are provisional)
+        settings = c.get(f"/api/projects/{pid}/settings").json()
+        settings["include_proposed"] = True
     model = c.get(f"/api/projects/{pid}/drawings/{did}/model").json()["model"]
-    # --- calculate (proposed geometry allowed: results are provisional)
-    settings = c.get(f"/api/projects/{pid}/settings").json()
-    settings["include_proposed"] = True
     run = c.post(f"/api/projects/{pid}/drawings/{did}/calculate", json=dict(settings=settings, save=False)).json()
     by_id = {r["location_id"]: r for r in run["results"]}
     rows = []
@@ -191,6 +205,7 @@ def measure(pdf: str, truth_path: str, mode: str = "auto", placement: str = "tru
         mean_abs_error_pct=round(sum(errs) / len(errs), 1) if errs else None,
         manual_steps=len(steps), steps=steps, results=rows,
         suggestions=dict(locations=len(sugg["locations"]), destinations=len(sugg["destinations"])),
+        drawing_check=check, provisional_results=run["summary"].get("provisional"),
     )
 
 

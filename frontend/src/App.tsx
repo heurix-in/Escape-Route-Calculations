@@ -15,6 +15,7 @@ import Reports from "./pages/Reports";
 import Revisions from "./pages/Revisions";
 import SettingsPage from "./pages/SettingsPage";
 import Simulation from "./pages/Simulation";
+import Verification from "./pages/Verification";
 
 export default function App() {
   const { loadProjects, openProject } = useStore();
@@ -39,6 +40,7 @@ export default function App() {
         <Route path="/projects" element={<Projects />} />
         <Route path="/drawings" element={<DrawingManager />} />
         <Route path="/interpreter" element={<Interpreter />} />
+        <Route path="/verification" element={<Verification />} />
         <Route path="/editor" element={<Editor />} />
         <Route path="/locations" element={<Locations />} />
         <Route path="/destinations" element={<Destinations />} />

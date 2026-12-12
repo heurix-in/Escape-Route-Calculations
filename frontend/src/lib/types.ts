@@ -15,14 +15,21 @@ export interface Edge {
   confidence: number; points: number[][]; width_m?: number | null; length_override_m?: number | null;
   rise_m?: number | null; speed_factor: number; delay_s: number; closed: boolean; label: string; needs_review: boolean;
 }
-export interface Zone { id: string; kind: ZoneKind; points: number[][]; level: string; label: string; source: string; confidence: number }
+export interface Zone {
+  id: string; kind: ZoneKind; points: number[][]; level: string; label: string; source: string; confidence: number;
+  status?: Status; needs_review?: boolean;
+}
+/** Fields on points suggested from the drawing (Phase 2). Missing on hand-placed points = confirmed. */
+export interface Suggested { status?: Status; source?: string; confidence?: number; reason?: string }
 export interface Location {
   id: string; name: string; x: number; y: number; level: string; personnel: number; category: string;
   assigned_destination?: string | null; start_delay_s: number; notes: string;
+  status?: Status; source?: string; confidence?: number; reason?: string;
 }
 export interface Destination {
   id: string; name: string; x: number; y: number; level: string; category: DestCategory; capacity?: number | null;
   available: boolean; accessible: boolean; notes: string;
+  status?: Status; source?: string; confidence?: number; reason?: string;
 }
 export interface DrawingModel {
   levels: Level[]; nodes: Node[]; edges: Edge[]; zones: Zone[]; locations: Location[]; destinations: Destination[];
@@ -41,6 +48,7 @@ export interface Drawing {
   status: "draft" | "approved" | "superseded"; uploaded_at: string; page_index: number; pages: PageInfo[];
   meta: { title: string; drawing_number: string; revision_text: string; scale_text: string; paper_size: string; producer: string };
   calibration: Calibration; calibration_candidates: any[]; model_version: number; approved_at?: string | null; notes: string;
+  verified_model_version?: number | null; verified_at?: string | null; verified_note?: string; drawing_read?: any;
 }
 export interface SpeedProfile {
   id: string; name: string; horizontal: number; stair_up: number | null; stair_down: number | null;
@@ -99,7 +107,36 @@ export interface CalcRun {
   overrides: { closed_edges: string[]; closed_nodes: string[]; unavailable_destinations: string[] };
   network: { nodes: number; segments_used: number; segments_excluded: Record<string, string>; proposed_segments_used: string[] };
   warnings: string[]; assumptions: string[]; summary: RunSummary; results: RouteResult[];
+  drawing_check?: DrawingCheckGate;
 }
 export interface HeatSegment { edge_id: string; level: string; points: number[][]; values: (number | null)[]; directed: boolean; provisional: boolean }
 export interface Heatmap { category: string; bands: HeatBand[]; segments: HeatSegment[]; max_s: number | null; unreachable_samples: number; warnings: string[]; provisional?: boolean; destinations_excluded_inaccessible?: string[] }
 export interface RunListItem { id: string; kind: string; created_at: string; drawing: any; summary: any; label: string; overrides: any }
+
+// ---------------------------------------------------------------------------
+// Drawing check (Phase 2)
+// ---------------------------------------------------------------------------
+export interface DrawingCheckGate {
+  required: boolean; verified: boolean; model_version: number; verified_model_version?: number | null;
+  verified_at?: string | null; verified_note?: string; status: "not_required" | "checked" | "not_checked";
+}
+export type IssueSeverity = "blocker" | "review" | "info";
+export interface CheckIssue {
+  id: string; kind: string; severity: IssueSeverity; message: string; element_ids: string[]; at?: number[] | null;
+}
+export interface StatusCounts {
+  confirmed: number; proposed: number; rejected: number; proposed_by_confidence: { high: number; medium: number; low: number };
+}
+export interface Verification {
+  drawing_check: DrawingCheckGate; can_verify: boolean; needs_acknowledgement: boolean; issues: CheckIssue[];
+  issue_counts: Record<IssueSeverity, number>;
+  components: { index: number; segments: number; length_m: number | null; has_destination: boolean; edge_ids: string[] }[];
+  summary: Record<"edges" | "nodes" | "zones" | "locations" | "destinations", StatusCounts>;
+  suggestions: { id: string; type: "location" | "destination"; name: string; x: number; y: number; confidence: number; band: string; reason: string }[];
+  scale: { status: string; sources: any[]; issues: string[] } | null; reading: any; bands: Record<string, string>; version: number;
+}
+export interface BulkRequest {
+  action: "accept" | "reject" | "reset"; kinds?: ("edges" | "zones" | "locations" | "destinations")[];
+  min_confidence?: number | null; max_confidence?: number | null; rect?: number[] | null; ids?: string[] | null;
+  only_proposed?: boolean; version?: number;
+}

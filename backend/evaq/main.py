@@ -19,6 +19,7 @@ from .engine.congestion import simulate
 from .engine.network import Overrides
 from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
+from . import verification
 from .models import Calibration, Destination, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
 from .pdf import ingest
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
@@ -583,6 +584,7 @@ def interpret_auto(pid: str, did: str, req: AutoReq):
         store.save_model(pid, did, m)
         d.model_version += 1
         d.verified_model_version = None
+        d.drawing_read = dict(at=now(), summary=res["summary"], scale=res["scale"])
         store.save_drawing(d)
         store.audit(pid, "interpret.auto", f"{res['summary']} – added as PROPOSED", drawing_id=did)
     res["summary"]["access_legs"] = connect["legs"] if connect else 0
@@ -615,6 +617,78 @@ def interpret_connect(pid: str, did: str, req: ConnectReq):
 
 class PreprocessReq(BaseModel):
     dpi: float = 150
+
+
+# ---------------------------------------------------------------------------
+# Drawing check (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/verification")
+def get_verification(pid: str, did: str):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    res = verification.check(store.get_model(pid, did), d, p.settings)
+    res["version"] = d.model_version
+    return res
+
+
+class BulkReq(BaseModel):
+    action: Literal["accept", "reject", "reset"]
+    kinds: list[Literal["edges", "zones", "locations", "destinations"]] = ["edges", "zones", "locations", "destinations"]
+    min_confidence: Optional[float] = Field(None, ge=0, le=1)
+    max_confidence: Optional[float] = Field(None, ge=0, le=1)
+    rect: Optional[list[float]] = Field(None, min_length=4, max_length=4, description="x0, y0, x1, y1 in page units")
+    ids: Optional[list[str]] = None
+    only_proposed: bool = True
+    version: Optional[int] = None
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/verification/bulk")
+def bulk_review(pid: str, did: str, req: BulkReq):
+    d = _404(store.get_drawing, pid, did)
+    if req.version is not None and req.version != d.model_version:
+        raise HTTPException(409, f"Model was modified elsewhere (server version {d.model_version}). Reload first.")
+    m = store.get_model(pid, did)
+    changed = verification.bulk(m, req.action, req.kinds, req.min_confidence, req.max_confidence, req.rect, req.ids,
+                                req.only_proposed)
+    if changed["total"]:
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        store.save_drawing(d)
+        filt = ", ".join(x for x in (
+            f"confidence >= {req.min_confidence}" if req.min_confidence is not None else "",
+            f"confidence < {req.max_confidence}" if req.max_confidence is not None else "",
+            "in selected area" if req.rect else "", f"{len(req.ids)} chosen" if req.ids else "") if x) or "all"
+        store.audit(pid, f"review.bulk_{req.action}", f"{changed['total']} item(s) ({filt}; {', '.join(req.kinds)})",
+                    drawing_id=did, version=d.model_version)
+    return dict(changed=changed, version=d.model_version)
+
+
+class VerifyReq(BaseModel):
+    note: str = ""
+    acknowledge_review_items: bool = False
+    version: Optional[int] = None
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/verification/verify")
+def verify_drawing(pid: str, did: str, req: VerifyReq):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    if req.version is not None and req.version != d.model_version:
+        raise HTTPException(409, f"Model was modified elsewhere (server version {d.model_version}). Reload first.")
+    res = verification.check(store.get_model(pid, did), d, p.settings)
+    if not res["can_verify"]:
+        raise HTTPException(409, "Cannot mark the drawing as checked: " +
+                            "; ".join(i["message"] for i in res["issues"] if i["severity"] == "blocker"))
+    if res["needs_acknowledgement"] and not (req.acknowledge_review_items and req.note.strip()):
+        raise HTTPException(409, f"{res['issue_counts']['review']} item(s) to review. Look at them, then confirm "
+                                 "with a note that they are acceptable.")
+    verification.mark_verified(d, req.note.strip())
+    store.save_drawing(d)
+    store.audit(pid, "drawing.verify", f"Drawing check completed for model version {d.model_version}"
+                + (f" – {req.note.strip()}" if req.note.strip() else ""), drawing_id=did, version=d.model_version)
+    return dict(drawing_check=verification.gate(d, store.get_model(pid, did)))
 
 
 @app.post("/api/projects/{pid}/drawings/{did}/interpret/preprocess")
@@ -733,6 +807,7 @@ def _ov(req) -> Overrides:
 def _run_calc(pid, did, req: CalcRequest) -> dict:
     p, d, m, s, ref = _ctx(pid, did, req.settings)
     run = calculate(m, d.calibration, s, _ov(req), ref, req.location_ids)
+    verification.apply_gate_to_run(run, verification.gate(d, m))
     run["kind"] = "calculation"
     # immutable snapshot of exactly what was calculated (Phase 1: reports are rebuilt from this, never from the live model)
     run["model_snapshot"] = m.model_dump()
@@ -783,6 +858,12 @@ def run_heatmap(pid: str, did: str, req: HeatReq):
 def run_simulation(pid: str, did: str, req: CalcRequest):
     p, d, m, s, ref = _ctx(pid, did, req.settings)
     res = simulate(m, d.calibration, s, _ov(req))
+    g = verification.gate(d, m)
+    if g["required"] and not g["verified"]:
+        res["provisional"] = True
+        res.setdefault("warnings", []).insert(0, f"PROVISIONAL – the drawing check has not been completed for model version "
+                                                 f"{g['model_version']}.")
+    res["drawing_check"] = g
     res.update(kind="simulation", created_at=now(), drawing=ref, label=req.label,
                engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
                model_hash=model_hash(m), model_snapshot=m.model_dump(),
@@ -882,6 +963,10 @@ def approve(pid: str, did: str):
     p = _404(store.get_project, pid)
     d = _404(store.get_drawing, pid, did)
     calib.require_confirmed(d.calibration)
+    g = verification.gate(d, store.get_model(pid, did))
+    if g["required"] and not g["verified"]:
+        raise HTTPException(409, "This revision was read automatically from the drawing. Complete the drawing check "
+                                 "for the current model version before approving it.")
     for o in store.list_drawings(pid):
         if o.id != did and o.status == "approved":
             o.status = "superseded"

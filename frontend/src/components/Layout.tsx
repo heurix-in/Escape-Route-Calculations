@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import {
   Activity, BarChart3, Building2, Calculator, CheckCircle2, ChevronDown, Compass, FileStack, Flag, FolderKanban,
-  GitCompareArrows, LayoutDashboard, Loader2, Save, ScanSearch, Settings, Spline, Users, XCircle, Info, Flame,
+  GitCompareArrows, LayoutDashboard, Loader2, Save, ScanSearch, Settings, ShieldCheck, Spline, Users, XCircle, Info, Flame,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
@@ -13,6 +13,7 @@ const NAV: { to: string; label: string; icon: ReactNode }[] = [
   { to: "/projects", label: "Projects", icon: <FolderKanban size={17} /> },
   { to: "/drawings", label: "Drawing Manager", icon: <FileStack size={17} /> },
   { to: "/interpreter", label: "Layout Interpreter", icon: <ScanSearch size={17} /> },
+  { to: "/verification", label: "Drawing Check", icon: <ShieldCheck size={17} /> },
   { to: "/editor", label: "Escape Route Editor", icon: <Spline size={17} /> },
   { to: "/locations", label: "Personnel Locations", icon: <Users size={17} /> },
   { to: "/destinations", label: "Safe Destinations", icon: <Flag size={17} /> },

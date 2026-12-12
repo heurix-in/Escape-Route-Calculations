@@ -29,7 +29,7 @@ def main():
             (out_dir / f"{name}-{placement}.json").write_text(json.dumps(r, indent=1))
             rows.append(dict(plan=name, placement=placement, **{k: r[k] for k in (
                 "segments", "route_coverage_pct", "spurious_length_pct", "starts_routed", "within_5pct",
-                "mean_abs_error_pct", "manual_steps")}))
+                "mean_abs_error_pct", "manual_steps", "provisional_results", "drawing_check")}))
             print(json.dumps(rows[-1]))
     (out_dir / "summary.json").write_text(json.dumps(rows, indent=1))
 

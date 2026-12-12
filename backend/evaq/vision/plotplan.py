@@ -941,6 +941,50 @@ def connect_points(model, mpu: float, token: str, level: str = "L0", min_gap_m: 
 # ---------------------------------------------------------------------------
 
 
+def drop_covered_stubs(nodes: list[dict], edges: list[dict], mpu: float, tol_m: float = 1.0,
+                       cover: float = 0.9) -> tuple[list[dict], list[dict]]:
+    """Remove dead-end segments that lie on top of another segment (e.g. an arrow shaft drawn over the route).
+
+    Such a stub adds nothing to the network but shows up as a dead end and an overlap on the drawing check.
+    """
+    from shapely.geometry import LineString
+
+    pos = {n["id"]: (n["x"], n["y"]) for n in nodes}
+
+    def line(e):
+        return LineString([pos[e["a"]], *[tuple(p[:2]) for p in e.get("points", [])], pos[e["b"]]])
+
+    removed = 0
+    changed = True
+    while changed:
+        changed = False
+        deg: dict = {}
+        for e in edges:
+            deg[e["a"]] = deg.get(e["a"], 0) + 1
+            deg[e["b"]] = deg.get(e["b"], 0) + 1
+        for e in edges:
+            if deg[e["a"]] != 1 and deg[e["b"]] != 1:
+                continue
+            ln = line(e)
+            if ln.length == 0:
+                continue
+            others = [line(o) for o in edges if o is not e]
+            if not others:
+                continue
+            from shapely.ops import unary_union
+
+            near = unary_union([o.buffer(tol_m / mpu, cap_style=2) for o in others if o.distance(ln) <= tol_m / mpu])
+            if near.is_empty:
+                continue
+            if ln.intersection(near).length >= cover * ln.length:
+                edges = [o for o in edges if o is not e]
+                removed += 1
+                changed = True
+                break
+    used = {e["a"] for e in edges} | {e["b"] for e in edges}
+    return [n for n in nodes if n["id"] in used], edges
+
+
 def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: float = 150,
                    candidates: Optional[list] = None, confirmed_mpu: Optional[float] = None) -> dict:
     """Read a plot plan into proposed network, zones and suggested points.
@@ -978,6 +1022,7 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
             nodes.append(dict(n))
         for e in g_edges:
             edges.append(dict(e, kind="exit_route", source="detected_arrow"))
+        nodes, edges = drop_covered_stubs(nodes, edges, mpu)
         summary["notes"].append(f"{len(g_edges)} escape-route segments read from green linework, "
                                 f"{sum(1 for e in g_edges if e.get('directed'))} with arrow direction")
     else:
