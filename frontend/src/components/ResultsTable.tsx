@@ -70,7 +70,7 @@ export default function ResultsTable({ run, impacts, compact }: { run: CalcRun; 
               <H k="location_id">ID</H><H k="name">Location</H><H k="personnel" num>Pers.</H><H k="destination_name">Destination</H>
               <H k="distance_m" num>Distance m</H>
               {!compact && <><H k="walk_time_s" num>Horiz. s</H><H k="vertical_time_s" num>Vert. s</H><H k="additional_delay_s" num>Delay s</H></>}
-              <H k="total_time_s" num>Total s</H><H>Alt. route</H><H>Status</H>
+              <H k="total_time_s" num>Total s</H><H>Alt. route (no shared segment)</H><H>Status</H>
               <H k="verdict">Verdict</H>{!compact && <><H k="common_path_m" num>Common path m</H><H k="dead_end_m" num>Dead end m</H><H num>Indep. routes</H><H>Reason</H></>}
               {impacts && <H>Revision impact</H>}
             </tr>

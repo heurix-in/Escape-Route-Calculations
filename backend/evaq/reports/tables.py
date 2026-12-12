@@ -35,7 +35,7 @@ def escape_cells(r: dict) -> list:
 
 def _alt(r):
     if r.get("independent_routes", 0) >= 2:
-        return "Yes (independent)"
+        return "Yes (no shared segment)"
     if r.get("alternatives"):
         return "Partial (shares critical segment)"
     return "No"

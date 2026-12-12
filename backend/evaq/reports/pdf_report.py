@@ -308,7 +308,9 @@ def build_pdf(ctx: dict) -> bytes:
     else:
         S.append(Paragraph("Population congestion modelling was not performed for this revision.", BODY))
     H("Alternative Escape Route Analysis")
-    rows = [["Location", "Independent routes", "Primary (m / s)", "Alternatives (dest, m, s, overlap)", "Critical segment(s)"]]
+    S.append(Paragraph("Routes here are counted as independent when they share no segment. Routes that share no junction "
+                       "are counted in the Escape Route Analysis section; a junction both routes pass through is a single point of failure.", SMALL))
+    rows = [["Location", "Routes, no shared segment", "Primary (m / s)", "Alternatives (dest, m, s, overlap)", "Critical segment(s)"]]
     for r in res:
         alts = "; ".join(f"{a['destination_name']}: {a['distance_m']:.0f} m / {a['total_time_s']:.0f} s ({a['overlap_with_primary'] * 100:.0f}%)"
                          for a in r.get("alternatives", [])) or "none"
