@@ -1,0 +1,189 @@
+{
+ "plant": "legacy-test-plan-unmarked",
+ "scale_ratio": 1000,
+ "metres_per_unit": 0.35277777777777775,
+ "note": "Unmarked plan: no routes are drawn, so the reference network is the road centre-lines (grey double lines, 21 m wide) plus a straight access leg from each door to the nearest road (to both roads when the second is less than 1.5 times as far). Distances are the shortest path on that network. SS-2 differs from the drawn route on the vector plan (201 m to EAA-1 instead of the drawn 390 m to EAA-2).",
+ "starts": [
+  {
+   "id": "U100",
+   "name": "UNIT-100",
+   "page": [
+    350,
+    450
+   ],
+   "true_distance_m": 640.3,
+   "true_muster": "EAA-2"
+  },
+  {
+   "id": "U200",
+   "name": "UNIT-200",
+   "page": [
+    790,
+    450
+   ],
+   "true_distance_m": 485.1,
+   "true_muster": "EAA-2"
+  },
+  {
+   "id": "U300",
+   "name": "UNIT-300",
+   "page": [
+    1325,
+    500
+   ],
+   "true_distance_m": 336.9,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "CCR",
+   "name": "CCR",
+   "page": [
+    1750,
+    380
+   ],
+   "true_distance_m": 229.3,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "U400",
+   "name": "UNIT-400",
+   "page": [
+    1350,
+    950
+   ],
+   "true_distance_m": 254.0,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "SS2",
+   "name": "SS-2",
+   "page": [
+    1650,
+    1100
+   ],
+   "true_distance_m": 201.1,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "TK",
+   "name": "TANK FARM",
+   "page": [
+    570,
+    1175
+   ],
+   "true_distance_m": 306.9,
+   "true_muster": "EAA-2"
+  }
+ ],
+ "musters": [
+  {
+   "id": "EAA-1",
+   "name": "EMERGENCY ASSEMBLY AREA EAA-1",
+   "page": [
+    1950,
+    830
+   ]
+  },
+  {
+   "id": "EAA-2",
+   "name": "EAA-2",
+   "page": [
+    1030,
+    1585
+   ]
+  }
+ ],
+ "network_page": [
+  [
+   [
+    60,
+    830
+   ],
+   [
+    1990,
+    830
+   ]
+  ],
+  [
+   [
+    1030,
+    60
+   ],
+   [
+    1030,
+    1620
+   ]
+  ],
+  [
+   [
+    350,
+    450
+   ],
+   [
+    350,
+    830
+   ]
+  ],
+  [
+   [
+    790,
+    450
+   ],
+   [
+    790,
+    830
+   ]
+  ],
+  [
+   [
+    1325,
+    500
+   ],
+   [
+    1325,
+    830
+   ]
+  ],
+  [
+   [
+    1750,
+    380
+   ],
+   [
+    1750,
+    830
+   ]
+  ],
+  [
+   [
+    1350,
+    950
+   ],
+   [
+    1350,
+    830
+   ]
+  ],
+  [
+   [
+    1650,
+    1100
+   ],
+   [
+    1650,
+    830
+   ]
+  ],
+  [
+   [
+    570,
+    1175
+   ],
+   [
+    1030,
+    1175
+   ]
+  ]
+ ],
+ "road_width_m": 21.2
+}

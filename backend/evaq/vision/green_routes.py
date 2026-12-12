@@ -242,6 +242,134 @@ def detect_raster(page, dpi: float = 150, img: Optional[np.ndarray] = None, zoom
     return out
 
 
+def _raster_arrowheads(mask: np.ndarray, zoom: float) -> tuple[list, list, float]:
+    """Arrowheads in a green mask: blobs that survive an opening wider than the stroke, fitted with a triangle."""
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+    skel_all = skeletonize(mask > 0)
+    sw = float(np.median(dist[skel_all])) if skel_all.any() else 1.0
+    k = max(3, int(round(3.0 * sw)) | 1)
+    heads = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    hn, hl, hs, _ = cv2.connectedComponentsWithStats(heads, 8)
+    arrows, rejected = [], []
+    for i in range(1, hn):
+        x, y, w, h, area = hs[i]
+        if area < k * k * 0.4:
+            continue
+        comp = (hl[y:y + h, x:x + w] == i).astype(np.uint8)
+        cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cnt = max(cnts, key=cv2.contourArea)
+        ok, tri = cv2.minEnclosingTriangle(cnt.astype(np.float32))
+        if not ok or tri is None:
+            continue
+        tri = tri.reshape(-1, 2)
+        fill_ratio = cv2.contourArea(cnt) / max(1.0, cv2.contourArea(tri.astype(np.float32)))
+        if fill_ratio < 0.55:
+            rejected.append(dict(reason="solid green area – not an arrowhead", rect=[x / zoom, y / zoom, (x + w) / zoom, (y + h) / zoom]))
+            continue
+        ar = _arrow_from_triangle([(float(px + x) / zoom, float(py + y) / zoom) for px, py in tri])
+        if ar:
+            ar["confidence"] = round(ar["confidence"] * min(1.0, fill_ratio + 0.2), 3)
+            arrows.append(ar)
+    return arrows, rejected, sw
+
+
+def _rect_markers(segs, max_side: float, tol: float):
+    """Find small axis-aligned-ish boxes built from four segments (muster-point / legend symbols)."""
+    from .segments import angle_diff, seg_angle, seg_len
+
+    hz = [s for s in segs if angle_diff(seg_angle(s), 0) < 8]
+    vt = [s for s in segs if angle_diff(seg_angle(s), 90) < 8]
+    used, boxes = set(), []
+    for i, h1 in enumerate(hz):
+        for j, h2 in enumerate(hz):
+            if j <= i:
+                continue
+            x0 = max(min(h1[0][0], h1[1][0]), min(h2[0][0], h2[1][0]))
+            x1 = min(max(h1[0][0], h1[1][0]), max(h2[0][0], h2[1][0]))
+            if x1 - x0 < 0.6 * max(seg_len(h1), seg_len(h2)):
+                continue
+            y1, y2 = sorted([(h1[0][1] + h1[1][1]) / 2, (h2[0][1] + h2[1][1]) / 2])
+            if not (tol * 2 < y2 - y1 <= max_side) or seg_len(h1) > max_side:
+                continue
+            sides = [k for k, v in enumerate(vt) if abs(min(v[0][1], v[1][1]) - y1) < tol * 2 and abs(max(v[0][1], v[1][1]) - y2) < tol * 2
+                     and (abs((v[0][0] + v[1][0]) / 2 - x0) < tol * 2 or abs((v[0][0] + v[1][0]) / 2 - x1) < tol * 2)]
+            if len(sides) >= 2:
+                used.update({("h", i), ("h", j)} | {("v", k) for k in sides})
+                boxes.append([x0, y1, x1, y2])
+    def on_box(s):
+        for x0, y0, x1, y1 in boxes:
+            ok = True
+            for p in s:
+                dx = min(abs(p[0] - x0), abs(p[0] - x1)) if y0 - tol <= p[1] <= y1 + tol else 1e9
+                dy = min(abs(p[1] - y0), abs(p[1] - y1)) if x0 - tol <= p[0] <= x1 + tol else 1e9
+                if min(dx, dy) > tol * 1.5:
+                    ok = False
+            if ok:
+                return True
+        return False
+
+    return [s for s in segs if not on_box(s)], boxes
+
+
+def detect_raster_lines(page, dpi: float = 150, img: Optional[np.ndarray] = None, zoom: Optional[float] = None,
+                        hsv: Optional[dict] = None, texts: Optional[list] = None) -> dict:
+    """Phase 2 raster pipeline (scans): straight segments instead of pixel skeletons.
+
+    Green ink → probabilistic Hough segments (the allowed gap bridges dashes and scan drop-outs) →
+    collinear merge → small boxes become muster-point markers → arrowheads give direction →
+    the shared assembly (gap bridging with confidence, T-joins, direction votes).
+    """
+    from .segments import hough_segments, merge_collinear, node_segments, seg_len
+
+    if img is None:
+        img, zoom = render_page(page, dpi)
+    hsv = hsv or {}
+    mask = green_mask(img, tuple(hsv.get("h_range", (35, 90))), hsv.get("s_min", 60), hsv.get("v_min", 50))
+    if texts is None:
+        texts = extract_page(page)["texts"] if page is not None else []
+    if not mask.any():
+        out = _finish([], [], [], texts, page, 6.0, method="raster", zoom=zoom)
+        out["markers"] = []
+        return out
+    arrows, rejected, sw = _raster_arrowheads(mask, zoom)
+    stroke = max(1.0, 2 * sw / zoom)
+    gap_px = max(12, int(round(10.0 * zoom)))  # dash gaps up to ~10 pt
+    # remove arrowheads before line finding: their sides would otherwise become short stray segments
+    lines_mask = mask.copy()
+    k = max(3, int(round(3.0 * sw)) | 1)
+    heads = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    heads = cv2.dilate(heads, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    lines_mask[heads > 0] = 0
+    head_px = max([a.get("size", 0) * zoom for a in arrows] + [0])
+    gap_px = max(gap_px, int(1.4 * head_px))
+    raw = hough_segments(lines_mask, zoom, min_len_px=max(10, int(5 * zoom)), max_gap_px=gap_px, threshold=max(15, int(4 * zoom)))
+    segs = merge_collinear(raw, ang_tol=2.5, off_tol=max(2.0, 1.5 * stroke), gap_tol=10.0)
+    segs = merge_collinear(segs, ang_tol=6.0, off_tol=max(2.0, 1.5 * stroke), gap_tol=10.0)
+    head = float(np.median([a.get("size", 6.0) for a in arrows])) if arrows else 6.0
+    segs = [s for s in segs if seg_len(s) >= max(8.0, 1.2 * head)]
+    segs, boxes = _rect_markers(segs, max_side=150.0, tol=max(3.0, 2 * stroke))
+    markers = [dict(x=(b[0] + b[2]) / 2, y=(b[1] + b[3]) / 2, rect=b, reason="green box symbol (possible muster point)") for b in boxes]
+    # node the clean segments here (crossings, T-joins, short gaps) so the shared assembly needs no wide bridging
+    net = node_segments(segs, join_tol=max(25.0, 2.5 * head), snap_tol=max(1.5, stroke))
+    lines = []
+    for u, v, gap in net["edges"]:
+        a, b = net["nodes"][u], net["nodes"][v]
+        conf = 0.75 if math.dist(a, b) > 30 else 0.6
+        if gap > 0:
+            conf = min(conf, 0.6 if gap < 15 else 0.5)
+        lines.append(dict(coords=[list(a), list(b)], confidence=conf, src="raster_line", bridge=gap > 0))
+    out = _finish(lines, arrows, rejected, texts, page, 6.0, method="raster_lines", zoom=zoom)
+    out["method"] = "raster"
+    diag = math.hypot(page.rect.width, page.rect.height) if page is not None else 2000
+    markers = [m for m in markers if not (texts and _near_legend((m["x"], m["y"]), texts, diag * 0.04))]
+    out["markers"] = markers
+    out["stats"]["stroke_width_px"] = round(2 * sw, 2)
+    out["stats"]["markers"] = len(markers)
+    out["stats"]["line_segments"] = len(segs)
+    out["suggested_destinations"] += [dict(x=m["x"], y=m["y"], reason=m["reason"]) for m in markers]
+    return out
+
+
 def _finish(lines, arrows, rejected, texts, page, min_len, method, zoom=None) -> dict:
     diag = math.hypot(page.rect.width, page.rect.height) if page is not None else 2000
     snap = max(1.5, diag * 0.002)
@@ -259,11 +387,11 @@ def _finish(lines, arrows, rejected, texts, page, min_len, method, zoom=None) ->
                                    max(p[0] for p in l["coords"]), max(p[1] for p in l["coords"])]))
     arrows = [a for a in arrows if not (texts and _near_legend(a["tip"], texts, radius=diag * 0.04))]
     keep = [l for l in keep if sum(math.dist(l["coords"][i], l["coords"][i + 1]) for i in range(len(l["coords"]) - 1)) > 0.2]
-    bridges = bridge_gaps(keep, max_gap=diag * 0.03, t_join_tol=snap * 2)
+    bridges = [] if method == "raster_lines" else bridge_gaps(keep, max_gap=diag * 0.03, t_join_tol=snap * 2)
     head = max([a.get("size", 0) for a in arrows] + [0])
     net = assemble(keep + bridges, arrows, snap_tol=snap, id_prefix="g", source="detected_arrow",
                    min_edge_len=min_len * 0.25,
-                   merge_len=snap * 2 if method == "vector" else max(snap * 2, head * 1.5))
+                   merge_len=snap * 2 if method in ("vector", "raster_lines") else max(snap * 2, head * 1.5))
     # remove tiny isolated fragments (single short edge, both ends dangling)
     deg = {}
     for e in net["edges"]:
@@ -302,4 +430,4 @@ def detect(page, prefer: str = "auto", dpi: float = 150, hsv: Optional[dict] = N
         v = detect_vector(page)
         if v["edges"] or prefer == "vector":
             return v
-    return detect_raster(page, dpi=dpi, hsv=hsv)
+    return detect_raster_lines(page, dpi=dpi, hsv=hsv)
