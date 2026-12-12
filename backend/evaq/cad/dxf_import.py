@@ -274,7 +274,7 @@ def _extents(prims: list, texts: list):
 
 def dxf_to_pdf(data: bytes) -> tuple[bytes, dict]:
     """Draw the DXF model space onto one vector PDF page. Returns the PDF and an import record."""
-    import pymupdf as fitz
+    from ..pdf.writer import SheetWriter
 
     doc, auditor = _load(data)
     msp = doc.modelspace()
@@ -299,11 +299,11 @@ def dxf_to_pdf(data: bytes) -> tuple[bytes, dict]:
     oy = MARGIN_PT + ((ph - 2 * MARGIN_PT) - h * s) / 2
 
     def P(x, y):
-        return fitz.Point(ox + (x - x0) * s, oy + (y1 - y) * s)
+        return (ox + (x - x0) * s, oy + (y1 - y) * s)
 
-    pdf = fitz.open()
-    page = pdf.new_page(width=pw, height=ph)
-    shape = page.new_shape()
+    pdf = SheetWriter()
+    page = pdf.new_page(pw, ph)
+    shape: list = []  # sub-paths waiting to be painted with the current style
     escape_entities = 0
     # fills first, then lines, so outlines stay visible
     order = sorted(out["prims"], key=lambda p: (not p["fill"], p.get("thin", False)))
@@ -320,15 +320,12 @@ def dxf_to_pdf(data: bytes) -> tuple[bytes, dict]:
         width = 0.3 if p.get("thin") else max(0.25, st.width_mm * 72 / 25.4)
         key = (rgb, round(width, 2), _dashes(st.ltype) if not p["fill"] else None, p["fill"])
         if pending is not None and pending != key:
-            _finish(shape, pending)
-        if p["fill"]:
-            shape.draw_polyline(pts)
-        else:
-            shape.draw_polyline(pts)
+            _finish(page, shape, pending)
+            shape = []
+        shape.append(pts)
         pending = key
     if pending is not None:
-        _finish(shape, pending)
-    shape.commit()
+        _finish(page, shape, pending)
     n_text = 0
     for t in out["texts"]:
         fs = max(1.5, t["h"] * s / 0.72)
@@ -338,15 +335,13 @@ def dxf_to_pdf(data: bytes) -> tuple[bytes, dict]:
         try:
             r90 = round(rot / 90) * 90 % 360
             if abs(rot - r90) < 1.0 or abs(rot - r90 - 360) < 1.0:
-                page.insert_text(q, t["text"], fontsize=fs, color=rgb, rotate=r90)
-            else:
-                page.insert_text(q, t["text"], fontsize=fs, color=rgb, morph=(q, fitz.Matrix(-rot)))
+                rot = r90  # snap near-right angles, as before
+            page.text(q, t["text"], size=fs, color=rgb, rotate=rot)
             n_text += 1
         except Exception as ex:  # noqa: BLE001
             out["errors"].append(f"text: {ex}"[:120])
-    pdf.set_metadata(dict(producer="EVAQ DXF import", title="DXF import"))
-    pdf_bytes = pdf.tobytes(deflate=True)
-    pdf.close()
+    pdf.set_metadata(producer="EVAQ DXF import", title="DXF import")
+    pdf_bytes = pdf.tobytes()
     layers = []
     for lay in doc.layers:
         name = lay.dxf.name
@@ -379,12 +374,13 @@ def dxf_to_pdf(data: bytes) -> tuple[bytes, dict]:
     return pdf_bytes, info
 
 
-def _finish(shape, key):
+def _finish(page, subpaths, key):
+    """Paint the collected sub-paths as one PDF path in the given style."""
     rgb, width, dashes, fill = key
     if fill:
-        shape.finish(color=rgb, fill=rgb, width=0.2, closePath=True)
+        page.path(subpaths, color=rgb, fill=rgb, width=0.2, close=True)
     else:
-        shape.finish(color=rgb, width=width, dashes=dashes, closePath=False)
+        page.path(subpaths, color=rgb, width=width, dashes=dashes, close=False)
 
 
 def _notes(insunits, m_per_du, escape_entities, out, stray) -> list[str]:

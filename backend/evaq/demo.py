@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import math
 
-import pymupdf as fitz
-
 from .models import Area, CriteriaSet, Destination, DrawingModel, Edge, Level, Location, Node, Zone
+from .pdf.writer import SheetWriter
 
 A3 = (1190.55, 841.89)
 SCALE = 500  # 1:500 @ A3
@@ -22,11 +21,11 @@ def _arrowhead(page, tip, direction, size=9):
     dx, dy = dx / n, dy / n
     bx, by = tip[0] - dx * size, tip[1] - dy * size
     px, py = -dy * size * 0.45, dx * size * 0.45
-    page.draw_polyline([tip, (bx + px, by + py), (bx - px, by - py)], color=None, fill=GREEN, closePath=True)
+    page.polyline([tip, (bx + px, by + py), (bx - px, by - py)], color=None, fill=GREEN, close=True)
 
 
 def _route(page, pts, spacing=90):
-    page.draw_polyline(pts, color=GREEN, width=2.2)
+    page.polyline(pts, color=GREEN, width=2.2)
     acc = 0.0
     next_head = spacing * 0.6
     for i in range(len(pts) - 1):
@@ -43,61 +42,61 @@ def _route(page, pts, spacing=90):
 
 
 def _dim(page, x0, x1, y, text):
-    page.draw_line((x0, y), (x1, y), color=GREY, width=0.5)
+    page.line((x0, y), (x1, y), color=GREY, width=0.5)
     for x in (x0, x1):
-        page.draw_line((x, y - 4), (x, y + 4), color=GREY, width=0.5)
-    page.insert_text(((x0 + x1) / 2 - len(text) * 2.2, y - 3), text, fontsize=7, color=GREY)
+        page.line((x, y - 4), (x, y + 4), color=GREY, width=0.5)
+    page.text(((x0 + x1) / 2 - len(text) * 2.2, y - 3), text, size=7, color=GREY)
 
 
 def draw_plant(rev: str = "A", arrows: bool = True) -> bytes:
-    doc = fitz.open()
-    page = doc.new_page(width=A3[0], height=A3[1])
+    doc = SheetWriter()
+    page = doc.new_page(A3[0], A3[1])
     # frame + plant boundary
-    page.draw_rect(fitz.Rect(15, 15, A3[0] - 15, A3[1] - 15), color=BLACK, width=1.2)
-    page.draw_rect(fitz.Rect(40, 40, 1000, 800), color=BLACK, width=1.5, dashes="[8 4] 0")
+    page.rect(15, 15, A3[0] - 15, A3[1] - 15, color=BLACK, width=1.2)
+    page.rect(40, 40, 1000, 800, color=BLACK, width=1.5, dashes="[8 4] 0")
     # roads (double lines)
     for y in (380, 420):
-        page.draw_line((40, y), (1000, y), color=GREY, width=0.8)
+        page.line((40, y), (1000, y), color=GREY, width=0.8)
     for x in (500, 540):
-        page.draw_line((x, 40), (x, 380), color=GREY, width=0.8)
-        page.draw_line((x, 420), (x, 800), color=GREY, width=0.8)
+        page.line((x, 40), (x, 380), color=GREY, width=0.8)
+        page.line((x, 420), (x, 800), color=GREY, width=0.8)
     # buildings
     bld = [((100, 100, 300, 250), "COMPRESSOR HOUSE"), ((600, 100, 760, 220), "PUMP HOUSE"),
            ((820, 100, 960, 250), "CONTROL ROOM"), ((620, 560, 760, 700), "ELECTRICAL SUBSTATION")]
     for (x0, y0, x1, y1), name in bld:
-        page.draw_rect(fitz.Rect(x0, y0, x1, y1), color=BLACK, width=1.2, fill=(0.93, 0.94, 0.96))
-        page.insert_text((x0 + 6, y0 + 16), name, fontsize=8)
+        page.rect(x0, y0, x1, y1, color=BLACK, width=1.2, fill=(0.93, 0.94, 0.96))
+        page.text((x0 + 6, y0 + 16), name, size=8)
     # doors (gaps marked)
     for x, y in ((200, 250), (200, 100), (680, 220), (890, 250), (620, 640)):
-        page.draw_rect(fitz.Rect(x - 5, y - 2, x + 5, y + 2), color=BLACK, fill=(1, 1, 1), width=0.6)
+        page.rect(x - 5, y - 2, x + 5, y + 2, color=BLACK, fill=(1, 1, 1), width=0.6)
     # tank farm
-    page.draw_rect(fitz.Rect(90, 500, 320, 740), color=BLACK, width=1.0)
-    page.insert_text((96, 494), "TANK FARM (BUNDED)", fontsize=8)
+    page.rect(90, 500, 320, 740, color=BLACK, width=1.0)
+    page.text((96, 494), "TANK FARM (BUNDED)", size=8)
     for cx, cy in ((150, 560), (260, 560), (150, 680), (260, 680)):
-        page.draw_circle((cx, cy), 40, color=BLACK, width=1.0)
+        page.circle((cx, cy), 40, color=BLACK, width=1.0)
     # pipe rack platform (+6.0 m)
-    page.draw_rect(fitz.Rect(330, 305, 460, 325), color=BLACK, width=0.8, fill=(0.97, 0.95, 0.88))
-    page.insert_text((332, 300), "PIPE RACK PLATFORM EL +6.0 m", fontsize=6.5)
+    page.rect(330, 305, 460, 325, color=BLACK, width=0.8, fill=(0.97, 0.95, 0.88))
+    page.text((332, 300), "PIPE RACK PLATFORM EL +6.0 m", size=6.5)
     # stair symbol
-    page.draw_rect(fitz.Rect(450, 325, 470, 350), color=BLACK, width=0.6)
+    page.rect(450, 325, 470, 350, color=BLACK, width=0.6)
     for k in range(6):
-        page.draw_line((450, 328 + 4 * k), (470, 328 + 4 * k), color=BLACK, width=0.4)
-    page.insert_text((472, 342), "STAIR", fontsize=6)
+        page.line((450, 328 + 4 * k), (470, 328 + 4 * k), color=BLACK, width=0.4)
+    page.text((472, 342), "STAIR", size=6)
     if rev == "A":
-        page.draw_line((340, 325), (340, 350), color=BLACK, width=0.6)
-        page.draw_line((344, 325), (344, 350), color=BLACK, width=0.6)
-        page.insert_text((347, 342), "LADDER", fontsize=6)
+        page.line((340, 325), (340, 350), color=BLACK, width=0.6)
+        page.line((344, 325), (344, 350), color=BLACK, width=0.6)
+        page.text((347, 342), "LADDER", size=6)
     # muster points
     mp2 = (520, 760) if rev == "A" else (440, 760)
     for (x, y), name in (((960, 400), "MUSTER POINT 1"), (mp2, "ASSEMBLY POINT 2")):
-        page.draw_rect(fitz.Rect(x - 10, y - 10, x + 10, y + 10), color=GREEN, width=1.5)
-        page.insert_text((x - 30, y + 22), name, fontsize=7)
+        page.rect(x - 10, y - 10, x + 10, y + 10, color=GREEN, width=1.5)
+        page.text((x - 30, y + 22), name, size=7)
     # revision B changes
     if rev == "B":
-        page.draw_rect(fitz.Rect(330, 370, 420, 430), color=BLACK, width=1.2, fill=(0.85, 0.85, 0.85))
-        page.insert_text((332, 440), "NEW SKID K-102", fontsize=7)
-        page.draw_rect(fitz.Rect(495, 450, 545, 560), color=(0.8, 0, 0), width=1.0, dashes="[3 3] 0")
-        page.insert_text((548, 500), "RESTRICTED – PIPE RACK FDN", fontsize=6.5, color=(0.8, 0, 0))
+        page.rect(330, 370, 420, 430, color=BLACK, width=1.2, fill=(0.85, 0.85, 0.85))
+        page.text((332, 440), "NEW SKID K-102", size=7)
+        page.rect(495, 450, 545, 560, color=(0.8, 0, 0), width=1.0, dashes="[3 3] 0")
+        page.text((548, 500), "RESTRICTED – PIPE RACK FDN", size=6.5, color=(0.8, 0, 0))
     # dimensions (mm) for calibration detection
     _dim(page, 100, 300, 85, f"{200 * MPU * 1000:.0f}")
     _dim(page, 600, 760, 85, f"{160 * MPU * 1000:.0f}")
@@ -121,27 +120,25 @@ def draw_plant(rev: str = "A", arrows: bool = True) -> bytes:
         _route(page, [(330, 620), (505, 620)])
         _route(page, [(615, 640), (535, 640)])
     # legend + title block
-    page.draw_rect(fitz.Rect(1010, 40, 1175, 800), color=BLACK, width=1.0)
-    page.insert_text((1020, 60), "LEGEND", fontsize=9)
+    page.rect(1010, 40, 1175, 800, color=BLACK, width=1.0)
+    page.text((1020, 60), "LEGEND", size=9)
     if arrows:
-        page.draw_line((1020, 80), (1060, 80), color=GREEN, width=2.2)
+        page.line((1020, 80), (1060, 80), color=GREEN, width=2.2)
         _arrowhead(page, (1068, 80), (1, 0))
-        page.insert_text((1074, 83), "ESCAPE ROUTE", fontsize=7)
-    page.insert_text((1020, 100), "MUSTER / ASSEMBLY POINT", fontsize=7)
+        page.text((1074, 83), "ESCAPE ROUTE", size=7)
+    page.text((1020, 100), "MUSTER / ASSEMBLY POINT", size=7)
     # scale bar 20 m
     L = 20 / MPU
-    page.draw_line((1020, 650), (1020 + L, 650), color=BLACK, width=1.0)
-    page.insert_text((1018, 664), "0", fontsize=7)
-    page.insert_text((1020 + L - 8, 664), "20 m", fontsize=7)
-    page.insert_text((1020, 700), "EVAQ DEMO PLANT", fontsize=10)
-    page.insert_text((1020, 714), "OVERALL PLOT PLAN", fontsize=8)
-    page.insert_text((1020, 732), "DWG NO: DEMO-PP-001", fontsize=7)
-    page.insert_text((1020, 746), f"REV: {rev}", fontsize=7)
-    page.insert_text((1020, 760), "SCALE 1:500 @ A3", fontsize=7)
-    doc.set_metadata({"title": f"EVAQ Demo Plant – Plot Plan Rev {rev}", "producer": "EVAQ demo generator"})
-    data = doc.tobytes()
-    doc.close()
-    return data
+    page.line((1020, 650), (1020 + L, 650), color=BLACK, width=1.0)
+    page.text((1018, 664), "0", size=7)
+    page.text((1020 + L - 8, 664), "20 m", size=7)
+    page.text((1020, 700), "EVAQ DEMO PLANT", size=10)
+    page.text((1020, 714), "OVERALL PLOT PLAN", size=8)
+    page.text((1020, 732), "DWG NO: DEMO-PP-001", size=7)
+    page.text((1020, 746), f"REV: {rev}", size=7)
+    page.text((1020, 760), "SCALE 1:500 @ A3", size=7)
+    doc.set_metadata(title=f"EVAQ Demo Plant – Plot Plan Rev {rev}", producer="EVAQ demo generator")
+    return doc.tobytes()
 
 
 def demo_model(rev: str = "A") -> DrawingModel:

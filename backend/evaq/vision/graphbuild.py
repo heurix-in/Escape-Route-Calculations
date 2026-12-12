@@ -8,7 +8,12 @@ import cv2
 import numpy as np
 import shapely
 from shapely.geometry import LineString, MultiLineString, Point
-from shapely.ops import linemerge, unary_union
+from shapely.ops import linemerge
+
+# Lines are noded on a 0.001 page-unit grid. Without it, two lines drawn on top of each other whose
+# coordinates differ only by floating-point noise (a few millionths of a point, which depends on the PDF
+# writer and reader) are noded as near-parallel crossing lines and break the route into slivers.
+NODE_GRID = 1e-3
 
 # ---------------------------------------------------------------------------
 # Skeleton → polylines
@@ -148,7 +153,7 @@ def bridge_gaps(lines: list[dict], max_gap: float, max_angle_deg: float = 35.0, 
     raw = [g for g in raw if g.length > 0]
     if not raw:
         return []
-    noded = unary_union(raw)
+    noded = shapely.union_all(raw, grid_size=NODE_GRID)
     merged = noded if isinstance(noded, LineString) else linemerge(noded)
     geoms = list(merged.geoms) if isinstance(merged, MultiLineString) else [merged]
     # endpoint degree on the noded network
@@ -247,7 +252,7 @@ def assemble(
     bridge_flags = [l.get("bridge", False) for l in lines if len(l["coords"]) >= 2 and LineString(l["coords"]).length > 0]
     if not geoms:
         return dict(nodes=[], edges=[])
-    noded = unary_union(geoms)
+    noded = shapely.union_all(geoms, grid_size=NODE_GRID)
     merged = linemerge(noded) if not isinstance(noded, LineString) else noded
     chains = list(merged.geoms) if isinstance(merged, MultiLineString) else [merged]
 

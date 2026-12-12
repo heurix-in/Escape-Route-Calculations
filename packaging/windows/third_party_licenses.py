@@ -29,8 +29,11 @@ NATIVE = [
     ("Python (CPython runtime)", "3.12", "PSF-2.0", "python3*.dll / python runtime", ""),
     ("PyInstaller bootloader", "-", "GPL-2.0-or-later WITH Bootloader exception", "EVAQ.exe stub",
      "The exception allows distributing the bootloader with closed-source programs."),
-    ("MuPDF", "bundled with PyMuPDF", "AGPL-3.0-or-later (or Artifex commercial licence)", "pymupdf/_mupdf*.pyd",
-     "Copyleft - see notes."),
+    ("PDFium (PDF reading and page drawing)", "bundled with pypdfium2", "BSD-3-Clause / Apache-2.0",
+     "pypdfium2_raw/pdfium.dll",
+     "Built by pdfium-binaries. Its own third-party parts (FreeType under the FreeType Licence, HarfBuzz, ICU, "
+     "libjpeg-turbo, OpenJPEG, Little CMS, libpng, libtiff, zlib, Abseil, AGG 2.3, fast_float, simdutf, Highway, "
+     "Brotli, libyuv, llvm-libc) are permissive; their texts ship in the pypdfium2 notices below."),
     ("OpenBLAS", "bundled with NumPy/SciPy", "BSD-3-Clause", "numpy.libs / scipy.libs", ""),
     ("libgfortran / libquadmath (MinGW runtime)", "bundled with SciPy", "GPL-3.0-or-later WITH GCC Runtime Library Exception",
      "scipy.libs", "The runtime exception allows use in closed-source programs."),

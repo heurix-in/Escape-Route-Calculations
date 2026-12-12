@@ -5,10 +5,9 @@ from typing import Optional
 
 import cv2
 import numpy as np
-import pymupdf as fitz
 
 from ..models import DrawingModel
-from ..pdf.ingest import render_page
+from ..pdf.ingest import open_pdf, render_page
 
 PALETTE = [(0xD6, 0x5F, 0x1F), (0x2E, 0x8B, 0x22), (0x99, 0x33, 0xCC), (0x00, 0x88, 0xCC), (0xC0, 0x39, 0x2B),
            (0x16, 0xA0, 0x85), (0x8E, 0x44, 0xAD), (0xD3, 0x54, 0x00), (0x27, 0xAE, 0x60), (0x29, 0x80, 0xB9)]
@@ -24,7 +23,7 @@ def _hex(h: str):
 
 
 def base_image(pdf_path: str, page_index: int, dpi: float = 110, fade: float = 0.45) -> tuple[np.ndarray, float]:
-    doc = fitz.open(pdf_path)
+    doc = open_pdf(pdf_path)
     img, zoom = render_page(doc[page_index], dpi)
     doc.close()
     white = np.full_like(img, 255)

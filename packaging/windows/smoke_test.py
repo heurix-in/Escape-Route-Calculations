@@ -2,7 +2,7 @@
 
 Starts the built program with --no-browser on a spare port and a throw-away data folder, then checks
 that the main parts of the bundle work: the server answers, the screens are served, the demo project
-reads its PDF drawings and calculates (PyMuPDF, OpenCV, NumPy/SciPy), the flow simulation runs, the
+reads its PDF drawings and calculates (pypdfium2/PDFium, OpenCV, NumPy/SciPy), the flow simulation runs, the
 PDF / Word / Excel reports build (ReportLab, python-docx, openpyxl), a DXF drawing imports (ezdxf),
 and the program stops again.
 

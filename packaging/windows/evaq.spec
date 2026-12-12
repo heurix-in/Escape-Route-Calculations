@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parents[1]          # noqa: F821  (SPECPATH is set by PyInstaller)
 BACKEND = ROOT / "backend"
@@ -35,13 +35,17 @@ datas = [(str(DIST_UI), "frontend_dist")]
 for extra in ("THIRD-PARTY-LICENSES.txt", "LICENSE.txt"):
     if (HERE / extra).is_file():
         datas.append((str(HERE / extra), "."))
-for pkg in ("reportlab", "docx", "openpyxl", "ezdxf", "pymupdf", "fitz", "skimage", "shapely", "networkx"):
+for pkg in ("reportlab", "docx", "openpyxl", "ezdxf", "pypdfium2", "pypdfium2_raw", "skimage", "shapely", "networkx"):
     try:
         datas += collect_data_files(pkg)
     except Exception:
         pass
 
-hiddenimports = collect_submodules("evaq") + collect_submodules("uvicorn") + [
+# PDFium's DLL sits inside pypdfium2_raw and is loaded by path, so collect it explicitly
+binaries = collect_dynamic_libs("pypdfium2_raw")
+
+hiddenimports = collect_submodules("evaq") + collect_submodules("pypdfium2") + collect_submodules("uvicorn") + [
+    "pypdfium2_raw",
     "multipart", "python_multipart", "h11", "anyio._backends._asyncio",
     "sqlalchemy.dialects.sqlite", "pytesseract", "PIL.Image",
 ]
@@ -52,7 +56,7 @@ excludes = ["tkinter", "matplotlib", "IPython", "pytest", "_pytest", "PyQt5", "P
 a = Analysis(  # noqa: F821
     [str(HERE / "evaq_launcher.py")],
     pathex=[str(BACKEND)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

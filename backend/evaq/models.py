@@ -6,7 +6,7 @@ All drawing geometry (nodes, edge polylines, zones, locations, destinations) is
 stored in *page units*: PDF points (1/72 inch) of the displayed page, with the
 page rotation already applied, origin at the top-left corner and y pointing
 down. This is the same space PDF.js uses for a viewport at scale 1 and the same
-space PyMuPDF renders into (pixel / zoom).
+space the page renderer draws into (pixel / zoom).
 
 Real-world distances are only ever obtained through a *confirmed* calibration
 (``Calibration.metres_per_unit``). The calculation engine refuses to produce
