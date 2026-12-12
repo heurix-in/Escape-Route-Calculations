@@ -139,7 +139,10 @@ function recorderType() {
 }
 
 export default function Plant3D() {
-  const { projectId, drawing } = useStore();
+  const { project, projectId, drawing } = useStore();
+  // The 3D host element only exists once NeedDrawing shows the page (project and drawing loaded).
+  const shown = !!(project && drawing);
+  const [t3n, setT3n] = useState(0);
   const [runs, setRuns] = useState<any[]>([]);
   const [runId, setRunId] = useState("");
   const [rec, setRec] = useState<any>(null);
@@ -202,6 +205,7 @@ export default function Plant3D() {
     let raf = 0;
     const loop = () => { controls.update(); renderer.render(sc, camera); raf = requestAnimationFrame(loop); };
     loop();
+    setT3n((n) => n + 1);
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
@@ -211,7 +215,7 @@ export default function Plant3D() {
       renderer.domElement.remove();
       three.current = null;
     };
-  }, []);
+  }, [shown]);
 
   // plant geometry, hazard zones and people meshes for the selected run
   useEffect(() => {
@@ -239,7 +243,7 @@ export default function Plant3D() {
     t3.camera.position.set(c.x + span * 0.55, c.y + span * 0.75, c.z + span * 0.8);
     t3.camera.far = span * 20;
     t3.camera.updateProjectionMatrix();
-  }, [scene, rec]);
+  }, [scene, rec, t3n]);
 
   const elev = useMemo(() => Object.fromEntries((scene?.levels || []).map((l: any) => [l.id, l.elevation_m])), [scene]);
   const catOf = useMemo(() => new Map<number, string>((rec?.agent_index || []).map((a: any) => [a.id, a.category])), [rec]);
@@ -259,7 +263,7 @@ export default function Plant3D() {
     t3.people.instanceMatrix.needsUpdate = true;
     if (t3.people.instanceColor) t3.people.instanceColor.needsUpdate = true;
     t3.hz?.children.forEach((m) => { m.visible = showHazards && m.userData.time_s <= pb.t + 1e-9; });
-  }, [pos, catOf, showHazards, pb.t]);
+  }, [pos, catOf, showHazards, pb.t, t3n]);
 
   // stop the browser recording at the end of the playback
   useEffect(() => {
