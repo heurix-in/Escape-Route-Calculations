@@ -15,7 +15,7 @@ Rules enforced here (and reported, never silently patched):
   unless the engineer has confirmed it (``Edge.allow_zone_crossing``).
 * Possible drawing gaps are reported: segment ends that stop within the snap
   tolerance of another segment without being connected to it, and starting
-  locations that could attach to more than one segment (the alternative
+  locations or destinations that could attach to more than one segment (the alternative
   connections are kept so routing can compare them – see
   ``routing.connection_check``).
 """
@@ -32,6 +32,7 @@ from shapely.prepared import prep
 from ..models import VERTICAL_KINDS, DrawingModel, Settings
 
 SINK = "__SINK__"
+ON_SEGMENT_M = 0.05  # a destination this close to a segment is drawn on it (no connection comparison)
 
 
 @dataclass
@@ -237,8 +238,11 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                 pid, kind, vnode, edge_id=eid, distance_m=d * mpu, projection=(proj.x, proj.y), outside_walkable=outside,
                 confirmed=bool(attach_edge),
             )
-            # Keep the other candidate connections (one per segment) so the route from each can be compared.
-            if kind == "location" and not attach_edge and settings.connection_check:
+            # Keep the other candidate connections (one per segment) so the route via each can be compared
+            # (starting locations and destinations alike).
+            # A destination drawn on a segment (access leg <= ON_SEGMENT_M) is joined to it by the drawing
+            # itself – typically the end of the walkway that leads to it – so it is not compared.
+            if not attach_edge and settings.connection_check and not (kind == "destination" and d * mpu <= ON_SEGMENT_M):
                 chosen_ends = {(nodes[x].x, nodes[x].y) for x in (eid_edge[eid].a, eid_edge[eid].b)}
                 for k, (d2, eid2, s2, p2) in enumerate(valid[1:], 1):
                     if eid2 == eid:
@@ -248,7 +252,7 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                         {eid_edge[eid2].a, eid_edge[eid2].b} & {eid_edge[eid].a, eid_edge[eid].b}
                     ):
                         continue
-                    alt_v = f"lal:{pid}#{k}@{eid2}"
+                    alt_v = f"{'lal' if kind == 'location' else 'dal'}:{pid}#{k}@{eid2}"
                     splits.setdefault(eid2, []).append((s2, alt_v))
                     att.alternatives.append((alt_v, eid2, d2 * mpu))
             attachments[pid] = att
@@ -384,6 +388,15 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             leg["geom"] = [pos[att.graph_node], (src.x, src.y)]
             leg["head"] = node_id
             _add_arc(G, att.graph_node, node_id, leg)
+            # Alternative connections end in separate dead-end nodes: they are never routing targets,
+            # only used by routing.connection_check to compare the route via each candidate segment.
+            for k, (alt_v, eid2, dist_m) in enumerate(att.alternatives, 1):
+                alt_node = f"destination_alt:{pid}#{k}"
+                pos[alt_node] = (src.x, src.y)
+                level_of[alt_node] = src.level
+                G.add_node(alt_node, kind="destination_alt", ref=pid)
+                _add_arc(G, alt_v, alt_node, dict(leg, edge_id=f"access_alt:{pid}#{k}", plan_len_m=dist_m,
+                                                  geom=[pos[alt_v], (src.x, src.y)], head=alt_node))
         if att.outside_walkable:
             warnings.append(f"{att.kind.title()} {pid} lies outside the verified walkable area – results provisional")
 

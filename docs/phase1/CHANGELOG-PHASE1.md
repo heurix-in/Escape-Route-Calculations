@@ -1,7 +1,8 @@
 # EVAQ Phase 1 – Technical change log
 
-Base: commit `45ea4b6`. Branch: `phase1-calc-integrity` (local only, not pushed).
-Engine version `1.0.0` → `1.1.0`. The architecture is unchanged: same FastAPI
+Base: commit `45ea4b6`. Branch: `evaq-phase1-calculation-integrity-sbk4iv` on GitHub (new branch; the
+original branch `ccr-22425289-k8q625` is unchanged).
+Engine version `1.0.0` → `1.1.0` (items 1–10) → `1.1.1` (muster point connection check). The architecture is unchanged: same FastAPI
 backend modules, same JSON file storage, same React pages. No new screens or
 visual features; the frontend only shows the new status values.
 
@@ -26,10 +27,13 @@ visual features; the frontend only shows the new status values.
   "Possible drawing gap…" (up to 20 warnings), plus the number of separate
   network parts. Ends within 0.5 m of a start point or muster point are not
   reported (those are normal dead ends).
-- **Attachment alternatives**: when a start point snaps to a segment, the other
-  segments within the snap tolerance are kept as alternative connections
-  (separate access legs) so routing can compare them. `attach_edge` forces
-  one segment.
+- **Attachment alternatives**: when a start point or a destination snaps to a
+  segment, the other segments within the snap tolerance are kept as alternative
+  connections (separate access legs) so routing can compare them. For a
+  destination each alternative ends in its own dead-end node
+  (`destination_alt:<id>#k`) that is never a routing target. A destination
+  drawn on a segment (access leg ≤ 0.05 m, `ON_SEGMENT_M`) is taken as joined
+  there and gets no alternatives. `attach_edge` forces one segment.
 
 ## Routing (`backend/evaq/engine/routing.py`) – items 1, 6, 7, 10
 
@@ -39,6 +43,16 @@ visual features; the frontend only shows the new status values.
   `connection_check_required` and `provisional` flags and a warning naming
   both distances. The opposite case (nearest connection longer) is recorded
   only, since it errs on the safe side. Results carry `connection_check`.
+- **Muster point connection check** (1.1.1): the same comparison for the
+  destination of the chosen route. For each other segment within the snap
+  tolerance of the muster point, the route from the same start point to the
+  muster point connected via that segment is computed; if the chosen route is
+  shorter by more than max(10 m, 25 %), the result gets
+  `connection_check_required` and `provisional` and a warning naming the muster
+  point and both distances. Recorded in `connection_check.destination`
+  (status `confirmed`, `on_segment`, `single_candidate`, `checked` or
+  `review_required`). Because the result is flagged provisional, the
+  simulation, heatmap and reports show PROVISIONAL as for start points.
 - Summary adds `connection_check_required`; the run carries network
   `diagnostics`.
 - **Accessibility**: one helper `destination_allowed()` is used by both routing
@@ -125,8 +139,9 @@ relation, specific flows, boundary layers, door widths) are unchanged.
 
 ## Tests
 
-- New `backend/tests/test_phase1_regression.py`: 39 test cases with expected
-  values and derivations in the docstrings (see VERIFICATION-MATRIX.md).
-- Original 27 tests unchanged and passing; 66 in total.
+- New `backend/tests/test_phase1_regression.py`: 43 test cases with expected
+  values and derivations in the docstrings (see VERIFICATION-MATRIX.md),
+  including 4 for the muster point connection check (1.1.1).
+- Original 27 tests unchanged and passing; 70 in total.
 - `docs/phase1/phase1_cases.py` reproduces the before/after numbers against any
   backend folder.

@@ -23,7 +23,7 @@ import networkx as nx
 
 from .. import ENGINE_NAME, ENGINE_VERSION
 from ..models import Calibration, DrawingModel, Location, Settings
-from .network import SINK, Network, Overrides, build_network
+from .network import ON_SEGMENT_M, SINK, Network, Overrides, build_network
 from .timing import MOBILITY_LIMITED, arc_cost, pre_movement_delays, resolve_profile
 
 ALT_PENALTY = 6.0
@@ -304,6 +304,7 @@ def route_location(
         res["flags"].append("provisional")
         res["warnings"].append("Route relies on unverified (proposed) geometry or an unverified start area")
     _connection_check(net, loc, att, res, reach, base_w, profile, settings, nodes_by_id)
+    _destination_connection_check(net, best, res, lengths, paths, profile, settings, nodes_by_id)
 
     crit = settings.criteria
     exceeds = []
@@ -418,6 +419,67 @@ def _connection_check(net: Network, loc: Location, att, res: dict, reach: list[s
     )
 
 
+def _destination_connection_check(net: Network, dest_id: str, res: dict, lengths: dict, paths: dict, profile,
+                                  settings: Settings, nodes_by_id) -> None:
+    """The same connection check for the destination (muster point / safe area) of the chosen route.
+
+    A destination snapped to the nearest segment can create the same false
+    shortcut as a start point: the nearest segment may be a different walkway
+    that is not connected where it looks connected, while the walkway the
+    destination really belongs to stops short of it. For every other segment
+    within the snap tolerance of the destination, the route from the same start
+    point to the destination connected via that segment is computed; when the
+    route through the chosen connection is much shorter, the result is flagged
+    ``connection_check_required`` and PROVISIONAL until an engineer confirms the
+    connection (``Destination.attach_edge``). The same thresholds as for start
+    points apply. A destination drawn on a segment (access leg ≤ 0.05 m) is
+    taken as joined to it by the drawing and is not compared (status
+    ``on_segment``).
+    """
+    datt = net.attachments.get(dest_id)
+    if datt is None or datt.graph_node is None:
+        return
+    entry = dict(
+        destination_id=dest_id,
+        status="confirmed" if datt.confirmed else (
+            "checked" if datt.alternatives else ("on_segment" if datt.distance_m <= ON_SEGMENT_M else "single_candidate")),
+        chosen_edge_id=datt.edge_id, access_leg_m=round(datt.distance_m, 2), alternatives=[],
+    )
+    res.setdefault("connection_check", {})["destination"] = entry
+    if datt.confirmed or not datt.alternatives or not settings.connection_check:
+        return
+    chosen = res["distance_m"]
+    tol_m, ratio = settings.connection_shortcut_tolerance_m, settings.connection_shortcut_ratio
+    flagged = False
+    for k, (_alt_v, eid2, d2) in enumerate(datt.alternatives, 1):
+        tgt = f"destination_alt:{dest_id}#{k}"
+        alt = dict(edge_id=eid2, access_leg_m=round(d2, 2), distance_m=None)
+        entry["alternatives"].append(alt)
+        if tgt not in lengths:
+            continue
+        alt_dist = describe_path(net, net.G, paths[tgt], profile, settings, nodes_by_id)["distance_m"]
+        alt["distance_m"] = alt_dist
+        margin = max(tol_m, ratio * max(alt_dist, chosen))
+        if alt_dist - chosen > margin:
+            alt["finding"] = "chosen_connection_much_shorter"
+            flagged = True
+            res["warnings"].append(
+                f"Connection check required: muster point / safe destination '{res.get('destination_name') or dest_id}' "
+                f"connects to the nearest segment {datt.edge_id} ({datt.distance_m:.1f} m away) and the route is "
+                f"{chosen:.1f} m, but connecting it to segment {eid2} ({d2:.1f} m away) gives {alt_dist:.1f} m. "
+                "The short route may cross a drawing gap – confirm the connection. Result is PROVISIONAL."
+            )
+        elif chosen - alt_dist > margin:
+            # Conservative direction (nearest connection gives the longer route): recorded for review, not flagged.
+            alt["finding"] = "chosen_connection_longer_conservative"
+    entry["status"] = "review_required" if flagged else "checked"
+    if flagged:
+        for f in ("connection_check_required", "provisional"):
+            if f not in res["flags"]:
+                res["flags"].append(f)
+        res["connection_check"]["status"] = "review_required"
+
+
 def summarize(results: list[dict], model: DrawingModel) -> dict:
     ok = [r for r in results if r.get("total_time_s") is not None]
     times = [r["total_time_s"] for r in ok]
@@ -512,11 +574,12 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
         "Stair travel distance is measured along the pitch: √(plan length² + rise²) unless a measured length is entered.",
         f"Route optimisation objective: minimum estimated {'travel time' if settings.objective == 'time' else 'distance'}.",
         f"Destination selection: {'nearest available valid destination' if settings.destination_mode == 'nearest' else 'user-assigned destination (nearest used if unavailable)'}.",
-        f"Starting locations connect to the route network by a straight access leg (≤ {settings.snap_tolerance_m:g} m) that does not cross obstacle or restricted zones.",
+        f"Starting locations and destinations connect to the route network by a straight access leg (≤ {settings.snap_tolerance_m:g} m) that does not cross obstacle or restricted zones.",
         "Every route segment is checked against obstacle and restricted zones on its level; segments passing through "
         "one are excluded unless confirmed by the engineer.",
-        "Where a starting location lies within the snap tolerance of more than one segment, the route from each is "
-        "compared; much shorter routes via the nearest connection are flagged PROVISIONAL (possible drawing gap).",
+        "Where a starting location or a destination lies within the snap tolerance of more than one segment, the route "
+        "via each connection is compared; much shorter routes via the nearest connection are flagged PROVISIONAL "
+        "(possible drawing gap).",
         "Only confirmed route segments are used." if not settings.include_proposed else
         "Unverified (proposed) segments permitted – affected results are flagged PROVISIONAL and are not final engineering results.",
         "Escape-arrow directions are respected." if settings.respect_direction else "Segment direction restrictions ignored.",

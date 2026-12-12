@@ -125,6 +125,88 @@ def test_1_engineer_confirmed_connection_is_used_without_flag():
     assert r["connection_check"]["status"] == "confirmed"
 
 
+def muster_loop(gap: float):
+    """A loop of walkways whose last leg stops `gap` metres short of the muster point.
+
+    Start point at A(0,0). LEFT A(0,0)→B(0,50), TOP B→C(30,50), RIGHT C→D(30,0),
+    BOTTOM D→E(5+gap,0). Muster point M at (5,0): 5 m from the start of LEFT
+    (point A) and `gap` m from the end E of BOTTOM. The muster point really
+    belongs to the end of BOTTOM; LEFT and BOTTOM are not connected.
+    Correct escape route: 50 + 30 + 50 + (25 − gap) + gap access = 155 m.
+    The start point lies 5 + gap m from E, so with gap > 5 m it has only one
+    candidate segment (LEFT) and the start-point check does not apply.
+    """
+    nodes = [Node(id="A", x=0, y=0, status="confirmed"), Node(id="B", x=0, y=50, status="confirmed"),
+             Node(id="C", x=30, y=50, status="confirmed"), Node(id="D", x=30, y=0, status="confirmed"),
+             Node(id="E", x=5 + gap, y=0, status="confirmed")]
+    edges = [Edge(id="LEFT", a="A", b="B", status="confirmed"), Edge(id="TOP", a="B", b="C", status="confirmed"),
+             Edge(id="RIGHT", a="C", b="D", status="confirmed"), Edge(id="BOTTOM", a="D", b="E", status="confirmed")]
+    return DrawingModel(nodes=nodes, edges=edges,
+                        locations=[Location(id="L", name="Start", x=0, y=0, personnel=1)],
+                        destinations=[Destination(id="M", name="Muster", x=5, y=0)])
+
+
+def test_1_muster_snap_shortcut_across_drawing_gap_is_flagged():
+    """Open point closed after Phase 1: the connection check covered start points
+    only. Here the last walkway stops 6 m short of the muster point, and the
+    muster point snaps (10 m tolerance) to the nearest segment, LEFT, 5 m away –
+    next to the start point. The route reads 5 m (0 + 5 m access leg) instead of
+    the real 155 m (50 + 30 + 50 + 19 + 6 m access). The segment ends are 11 m
+    apart, outside the snap tolerance, so no general gap warning appears either.
+    Expected: ``connection_check_required`` and ``provisional`` on the result,
+    a warning naming the muster point and the 155.0 m route, and the
+    destination check recorded under ``connection_check['destination']``;
+    the simulation is PROVISIONAL too."""
+    m = muster_loop(6)
+    run = calculate(m, CAL, Settings())
+    r = run["results"][0]
+    assert r["distance_m"] == pytest.approx(5.0)  # the snapped route itself is still reported
+    assert "connection_check_required" in r["flags"]
+    assert "provisional" in r["flags"]
+    assert any("muster point" in w.lower() and "155.0 m" in w and "drawing gap" in w for w in r["warnings"])
+    dc = r["connection_check"]["destination"]
+    assert dc["destination_id"] == "M" and dc["chosen_edge_id"] == "LEFT" and dc["status"] == "review_required"
+    assert dc["alternatives"][0]["edge_id"] == "BOTTOM"
+    assert dc["alternatives"][0]["distance_m"] == pytest.approx(155.0)
+    assert r["connection_check"]["status"] == "review_required"
+    assert run["summary"]["connection_check_required"] == 1 and run["summary"]["provisional"] == 1
+    sim = simulate(m, CAL, Settings())
+    assert sim["provisional"] is True
+
+
+def test_1_muster_engineer_confirmed_connection_is_used_without_flag():
+    """With the muster point's connection confirmed to BOTTOM
+    (Destination.attach_edge) the route is 50 + 30 + 50 + 19 + 6 = 155 m and is
+    not flagged."""
+    m = muster_loop(6)
+    m.destinations[0].attach_edge = "BOTTOM"
+    r = calculate(m, CAL, Settings())["results"][0]
+    assert r["distance_m"] == pytest.approx(155.0)
+    assert "connection_check_required" not in r["flags"] and "provisional" not in r["flags"]
+    assert r["connection_check"]["destination"]["status"] == "confirmed"
+
+
+def test_1_muster_at_end_of_continuous_walkway_is_not_flagged():
+    """Control: a muster point at the end of one walkway drawn as 10 segments
+    touches two segments that share an end node. That is the same walkway, not
+    a gap, so nothing is flagged (60 m)."""
+    r = calculate(corridor(10), CAL, Settings())["results"][0]
+    assert r["distance_m"] == pytest.approx(60.0)
+    assert "connection_check_required" not in r["flags"] and "provisional" not in r["flags"]
+    assert r["connection_check"]["destination"]["status"] in ("single_candidate", "checked", "on_segment")
+
+
+def test_1_muster_drawn_on_segment_is_not_compared():
+    """Control: in the start-point gap case (u_route, 6 m gap) the muster point is
+    drawn exactly on the end of RIGHT, so the drawing itself joins it there. Only
+    the start-point connection is flagged (one warning, 105.0 m); the muster
+    point is recorded as ``on_segment`` and not compared with LEFT 7.8 m away."""
+    r = calculate(u_route(6), CAL, Settings())["results"][0]
+    assert r["connection_check"]["destination"]["status"] == "on_segment"
+    assert r["connection_check"]["destination"]["alternatives"] == []
+    assert sum("Connection check required" in w for w in r["warnings"]) == 1
+
+
 # ---------------------------------------------------------------------------
 # 2. Every route segment checked against obstacles / restricted zones
 # ---------------------------------------------------------------------------

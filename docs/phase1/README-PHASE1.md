@@ -18,15 +18,16 @@ or backend only:
 ```
 cd backend
 pip install -r requirements-dev.txt
-python -m pytest -q          # 66 tests
+python -m pytest -q          # 70 tests
 python -m uvicorn evaq.main:app --port 8000
 ```
 
 ## Known limits and open points
 
-1. **Connection check covers start points only.** Muster points can also snap
-   across a gap; that case is caught by the gap warning, not by a
-   route-by-route comparison.
+1. **Connection check now covers start points and muster points** (closed in
+   engine 1.1.1). A muster point drawn exactly on a segment (within 0.05 m) is
+   taken as joined there and is not compared. The check looks at the muster
+   point of the chosen route; other muster points are not compared.
 2. **Thresholds are judgement values**: 10 m / 25 % for the connection check,
    0.05 m for zone crossings. They are settings and should be reviewed by the
    engineering lead.
