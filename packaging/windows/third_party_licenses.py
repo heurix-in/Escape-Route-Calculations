@@ -130,7 +130,21 @@ def python_bundled(workdir: Path) -> list[metadata.Distribution]:
     return sorted(out.values(), key=lambda d: d.metadata["Name"].lower())
 
 
+# Packages whose metadata gives no licence, checked by hand against the project's own LICENSE file.
+CHECKED_BY_HAND = {
+    "clr_loader": "MIT (LICENSE file of github.com/pythonnet/clr-loader)",
+    "clr-loader": "MIT (LICENSE file of github.com/pythonnet/clr-loader)",
+}
+
+
 def python_licence(dist: metadata.Distribution) -> str:
+    lic = _python_licence(dist)
+    if lic == "UNKNOWN":
+        return CHECKED_BY_HAND.get((dist.metadata["Name"] or "").lower(), lic)
+    return lic
+
+
+def _python_licence(dist: metadata.Distribution) -> str:
     md = dist.metadata
     expr = md.get("License-Expression")
     if expr:
