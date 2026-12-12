@@ -1,6 +1,6 @@
 """Synthetic plot-plan generator for EVAQ Phase 2 tests (no real company drawings).
 
-Draws a gas-plant-like plot plan with PyMuPDF and writes three variants plus a
+Draws a gas-plant-like plot plan (ReportLab, via EVAQ's sheet writer) and writes three variants plus a
 ground-truth JSON:
 
 * ``<name>-vector.pdf``   clean CAD-style export with green escape routes + arrows
@@ -23,13 +23,101 @@ from pathlib import Path
 import cv2
 import networkx as nx
 import numpy as np
-import pymupdf as fitz
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+from evaq.pdf.reader import open_document  # noqa: E402
+from evaq.pdf.writer import SheetWriter  # noqa: E402
 
 MM_PER_PT = 25.4 / 72
 GREEN = (0.10, 0.55, 0.20)
 GREY = (0.55, 0.55, 0.55)
 BLACK = (0, 0, 0)
 LIGHT = (0.88, 0.88, 0.88)
+
+
+class Point(tuple):
+    """A sheet point with .x / .y, as the drawing code below expects."""
+
+    def __new__(cls, x, y):
+        return super().__new__(cls, (float(x), float(y)))
+
+    x = property(lambda self: self[0])
+    y = property(lambda self: self[1])
+
+
+class Rect(tuple):
+    def __new__(cls, *v):
+        if len(v) == 2:
+            (x0, y0), (x1, y1) = v
+        else:
+            x0, y0, x1, y1 = v
+        return super().__new__(cls, (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+
+    x0 = property(lambda self: self[0])
+    y0 = property(lambda self: self[1])
+    x1 = property(lambda self: self[2])
+    y1 = property(lambda self: self[3])
+    width = property(lambda self: self[2] - self[0])
+    height = property(lambda self: self[3] - self[1])
+
+
+class Shape:
+    """Collects line / rectangle / circle pieces and paints them in one style on ``finish``."""
+
+    def __init__(self, page):
+        self.page = page
+        self.items: list = []
+
+    def draw_line(self, a, b):
+        a, b = tuple(a), tuple(b)
+        if self.items and self.items[-1][0] == "poly" and self.items[-1][1][-1] == a:
+            self.items[-1][1].append(b)
+        else:
+            self.items.append(("poly", [a, b]))
+
+    def draw_polyline(self, pts):
+        self.items.append(("poly", [tuple(q) for q in pts]))
+
+    def draw_rect(self, r):
+        self.items.append(("rect", tuple(r)))
+
+    def draw_circle(self, c, r):
+        self.items.append(("circle", tuple(c), float(r)))
+
+    def finish(self, color=BLACK, fill=None, width=1.0, dashes=None, closePath=False):
+        polys = [it[1] for it in self.items if it[0] == "poly"]
+        if polys:
+            self.page.path(polys, color=color, fill=fill, width=width, dashes=dashes, close=closePath)
+        for it in self.items:
+            if it[0] == "rect":
+                self.page.rect(*it[1], color=color, fill=fill, width=width, dashes=dashes)
+            elif it[0] == "circle":
+                self.page.circle(it[1], it[2], color=color, fill=fill, width=width, dashes=dashes)
+        self.items = []
+
+    def commit(self):
+        pass
+
+
+class Sheet:
+    """A one-page drawing: ``save(path)``, ``tobytes()`` and ``sheet[0]`` (the page, opened for reading)."""
+
+    def __init__(self, width: float, height: float):
+        self.writer = SheetWriter()
+        self.page = self.writer.new_page(width, height)
+        self.rect = Rect(0, 0, width, height)
+        self._doc = None
+
+    def tobytes(self) -> bytes:
+        return self.writer.tobytes()
+
+    def save(self, path) -> None:
+        Path(path).write_bytes(self.tobytes())
+
+    def __getitem__(self, i):
+        if self._doc is None:
+            self._doc = open_document(self.tobytes())
+        return self._doc[i]
 
 
 class Plant:
@@ -41,11 +129,11 @@ class Plant:
         self.x0, self.y0 = x0, y0
 
     def P(self, x, y):
-        return fitz.Point(self.x0 + x / self.mpu, self.y0 + y / self.mpu)
+        return Point(self.x0 + x / self.mpu, self.y0 + y / self.mpu)
 
     def R(self, x0, y0, x1, y1):
         a, b = self.P(x0, y0), self.P(x1, y1)
-        return fitz.Rect(a, b)
+        return Rect(a, b)
 
     def u(self, m):
         return m / self.mpu
@@ -193,15 +281,15 @@ def _arrow(shape, pl, tail, tip, size_m=5.0):
     shape.finish(color=GREEN, fill=GREEN, width=0.5, closePath=True)
 
 
-def draw(L: dict, routes: bool) -> fitz.Document:
+def draw(L: dict, routes: bool) -> Sheet:
     pl = Plant(L["ratio"])
-    doc = fitz.open()
-    page = doc.new_page(width=2383.94, height=1683.78)
-    sh = page.new_shape()
-    W, H = page.rect.width, page.rect.height
+    doc = Sheet(2383.94, 1683.78)
+    page = doc.page
+    sh = Shape(page)
+    W, H = doc.rect.width, doc.rect.height
     # sheet frame and title block
-    sh.draw_rect(fitz.Rect(20, 20, W - 20, H - 20)); sh.finish(color=BLACK, width=2)
-    tb = fitz.Rect(W - 290, 40, W - 30, H - 40)
+    sh.draw_rect(Rect(20, 20, W - 20, H - 20)); sh.finish(color=BLACK, width=2)
+    tb = Rect(W - 290, 40, W - 30, H - 40)
     sh.draw_rect(tb); sh.finish(color=BLACK, width=1.5)
     # light coordinate grid every 50 m
     sx0, sy0, sx1, sy1 = L["site"]
@@ -241,7 +329,7 @@ def draw(L: dict, routes: bool) -> fitz.Document:
     for bl in L["buildings"]:
         sh.draw_rect(pl.R(*bl["rect"])); sh.finish(color=BLACK, fill=(0.85, 0.85, 0.85), width=1.4)
         dx, dy = bl["door"]
-        sh.draw_rect(fitz.Rect(pl.P(dx, dy).x - 6, pl.P(dx, dy).y - 3, pl.P(dx, dy).x + 6, pl.P(dx, dy).y + 3))
+        sh.draw_rect(Rect(pl.P(dx, dy).x - 6, pl.P(dx, dy).y - 3, pl.P(dx, dy).x + 6, pl.P(dx, dy).y + 3))
         sh.finish(color=BLACK, fill=(1, 1, 1), width=0.8)
     # restricted area: outline + 45° hatching
     rr = L["restricted"]["rect"]
@@ -268,9 +356,9 @@ def draw(L: dict, routes: bool) -> fitz.Document:
     # muster point symbols (green square with cross) – kept on every variant
     for m in L["musters"]:
         c = pl.P(*m["pos"])
-        sh.draw_rect(fitz.Rect(c.x - 12, c.y - 12, c.x + 12, c.y + 12)); sh.finish(color=GREEN, width=2)
-        sh.draw_line(fitz.Point(c.x - 12, c.y - 12), fitz.Point(c.x + 12, c.y + 12))
-        sh.draw_line(fitz.Point(c.x - 12, c.y + 12), fitz.Point(c.x + 12, c.y - 12))
+        sh.draw_rect(Rect(c.x - 12, c.y - 12, c.x + 12, c.y + 12)); sh.finish(color=GREEN, width=2)
+        sh.draw_line(Point(c.x - 12, c.y - 12), Point(c.x + 12, c.y + 12))
+        sh.draw_line(Point(c.x - 12, c.y + 12), Point(c.x + 12, c.y - 12))
         sh.finish(color=GREEN, width=1.2)
     # escape routes (green dashed + arrows), directed towards the nearest muster point
     if routes:
@@ -303,15 +391,15 @@ def draw(L: dict, routes: bool) -> fitz.Document:
     # legend
     lx, ly = tb.x0 + 20, tb.y0 + 40
     if routes:
-        sh.draw_line(fitz.Point(lx, ly + 40), fitz.Point(lx + 60, ly + 40)); sh.finish(color=GREEN, width=3, dashes="[14 6] 0")
-    sh.draw_rect(fitz.Rect(lx + 15, ly + 70, lx + 39, ly + 94)); sh.finish(color=GREEN, width=2)
+        sh.draw_line(Point(lx, ly + 40), Point(lx + 60, ly + 40)); sh.finish(color=GREEN, width=3, dashes="[14 6] 0")
+    sh.draw_rect(Rect(lx + 15, ly + 70, lx + 39, ly + 94)); sh.finish(color=GREEN, width=2)
     # scale bar 0-50-100 m
     sbx, sby = tb.x0 + 20, tb.y1 - 60
-    sh.draw_line(fitz.Point(sbx, sby), fitz.Point(sbx + pl.u(100), sby)); sh.finish(color=BLACK, width=2)
+    sh.draw_line(Point(sbx, sby), Point(sbx + pl.u(100), sby)); sh.finish(color=BLACK, width=2)
     sh.commit()
     # texts
     def txt(p, s, size=9, color=BLACK):
-        page.insert_text(p, s, fontsize=size, color=color)
+        page.text(p, s, size=size, color=color)
 
     for u in L["units"]:
         txt(pl.P(u["rect"][0] + 3, u["rect"][1] + 8), u["label"], 10)
@@ -321,7 +409,7 @@ def draw(L: dict, routes: bool) -> fitz.Document:
     txt(pl.P(rr[0], rr[3] + 7), L["restricted"]["label"], 8)
     for m in L["musters"]:
         c = pl.P(*m["pos"])
-        txt(fitz.Point(c.x + 16, c.y + 4), m["label"], 9)
+        txt(Point(c.x + 16, c.y + 4), m["label"], 9)
     for e in L["equipment"]:
         if "c" in e:
             c = pl.P(e["c"][0] + e["r"] + 1, e["c"][1])
@@ -331,31 +419,29 @@ def draw(L: dict, routes: bool) -> fitz.Document:
     for dm in L["dims"]:
         a, b2 = dm["a"], dm["b"]
         if dm.get("vertical"):
-            page.insert_text(pl.P(a[0] - 3, (a[1] + b2[1]) / 2 + 12), dm["text"], fontsize=8, rotate=90)
+            page.text(pl.P(a[0] - 3, (a[1] + b2[1]) / 2 + 12), dm["text"], size=8, rotate=90)
         else:
-            txt(fitz.Point((pl.P(*a).x + pl.P(*b2).x) / 2 - 18, pl.P(*a).y - 4), dm["text"], 8)
+            txt(Point((pl.P(*a).x + pl.P(*b2).x) / 2 - 18, pl.P(*a).y - 4), dm["text"], 8)
     for gx in range(0, int(sx1) + 1, 100):
         txt(pl.P(gx + 1, sy0 - 9), f"E {1000 + gx}", 6, GREY)
-    txt(fitz.Point(lx, ly), "LEGEND", 12)
+    txt(Point(lx, ly), "LEGEND", 12)
     if routes:
-        txt(fitz.Point(lx + 70, ly + 44), "ESCAPE ROUTE", 8)
-    txt(fitz.Point(lx + 50, ly + 86), "MUSTER POINT", 8)
-    txt(fitz.Point(tb.x0 + 20, tb.y1 - 200), "SYNTHETIC GAS PLANT B (TEST)", 11)
-    txt(fitz.Point(tb.x0 + 20, tb.y1 - 175), "PLOT PLAN - ESCAPE ROUTES" if routes else "OVERALL PLOT PLAN", 9)
-    txt(fitz.Point(tb.x0 + 20, tb.y1 - 150), "DWG No. TST-PP-0002  REV 0", 8)
-    txt(fitz.Point(tb.x0 + 20, tb.y1 - 125), f"SCALE 1:{L['ratio']:g} @ A1", 8)
-    txt(fitz.Point(sbx, sby + 14), "0", 7)
-    txt(fitz.Point(sbx + pl.u(50) - 4, sby + 14), "50", 7)
-    txt(fitz.Point(sbx + pl.u(100) - 8, sby + 14), "100 m", 7)
+        txt(Point(lx + 70, ly + 44), "ESCAPE ROUTE", 8)
+    txt(Point(lx + 50, ly + 86), "MUSTER POINT", 8)
+    txt(Point(tb.x0 + 20, tb.y1 - 200), "SYNTHETIC GAS PLANT B (TEST)", 11)
+    txt(Point(tb.x0 + 20, tb.y1 - 175), "PLOT PLAN - ESCAPE ROUTES" if routes else "OVERALL PLOT PLAN", 9)
+    txt(Point(tb.x0 + 20, tb.y1 - 150), "DWG No. TST-PP-0002  REV 0", 8)
+    txt(Point(tb.x0 + 20, tb.y1 - 125), f"SCALE 1:{L['ratio']:g} @ A1", 8)
+    txt(Point(sbx, sby + 14), "0", 7)
+    txt(Point(sbx + pl.u(50) - 4, sby + 14), "50", 7)
+    txt(Point(sbx + pl.u(100) - 8, sby + 14), "100 m", 7)
     return doc
 
 
-def scan(doc: fitz.Document, dpi=150, skew_deg=0.8, seed=3) -> fitz.Document:
+def scan(doc, dpi=150, skew_deg=0.8, seed=3) -> Sheet:
     """Print-and-scan imitation: render, skew, blur, noise, JPEG, re-embed at the same page size."""
     page = doc[0]
-    pix = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
-    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    img = page.render(dpi / 72)  # BGR
     h, w = img.shape[:2]
     M = cv2.getRotationMatrix2D((w / 2, h / 2), skew_deg, 1.0)
     img = cv2.warpAffine(img, M, (w, h), borderValue=(255, 255, 255))
@@ -364,9 +450,8 @@ def scan(doc: fitz.Document, dpi=150, skew_deg=0.8, seed=3) -> fitz.Document:
     noise = rng.normal(0, 9, img.shape)
     img = np.clip(img.astype(float) * 0.97 + noise + 4, 0, 255).astype(np.uint8)
     ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 55])
-    out = fitz.open()
-    p = out.new_page(width=page.rect.width, height=page.rect.height)
-    p.insert_image(p.rect, stream=jpg.tobytes())
+    out = Sheet(page.width, page.height)
+    out.page.image(0, 0, page.width, page.height, jpg.tobytes())
     return out
 
 

@@ -511,12 +511,13 @@ async def upload_drawing(
 def _align_model(pid: str, parent: Drawing, d: Drawing, model: DrawingModel) -> dict:
     """Transform cloned geometry onto the revised sheet when the sheets are offset/scaled."""
     import cv2
-    import pymupdf as fitz
 
-    da = fitz.open(store.pdf_path(pid, parent.id))
-    db = fitz.open(store.pdf_path(pid, d.id))
+    da = ingest.open_pdf(store.pdf_path(pid, parent.id))
+    db = ingest.open_pdf(store.pdf_path(pid, d.id))
     ia, za = ingest.render_page(da[parent.page_index], 72)
     ib, zb = ingest.render_page(db[d.page_index], 72)
+    da.close()
+    db.close()
     from .revision.compare import register
 
     # homography rev→base; we need base→rev for the cloned model
@@ -1483,11 +1484,11 @@ def _compare(pid: str, base_id: str, rev_id: str) -> dict:
     b = _404(store.get_drawing, pid, base_id)
     r = _404(store.get_drawing, pid, rev_id)
     mb, mr = store.get_model(pid, base_id), store.get_model(pid, rev_id)
-    import pymupdf as fitz
-
-    da, db = fitz.open(store.pdf_path(pid, base_id)), fitz.open(store.pdf_path(pid, rev_id))
+    da, db = ingest.open_pdf(store.pdf_path(pid, base_id)), ingest.open_pdf(store.pdf_path(pid, rev_id))
     ia, za = ingest.render_page(da[b.page_index], 100)
     ib, _ = ingest.render_page(db[r.page_index], 100)
+    da.close()
+    db.close()
     vis = visual_diff(ia, ib, p.settings.diff_colors, za)
     mpu = b.calibration.metres_per_unit or r.calibration.metres_per_unit or 1.0
     nd = network_diff(mb, mr, tol=max(0.5 / mpu, 1.0))

@@ -103,7 +103,9 @@ From source on any OS the same launcher is `cd backend && python -m evaq.desktop
 backend/evaq/
   models.py              domain model (pydantic): network, zones, locations, destinations, calibration, settings
   calibration.py         two-point, scale ratio (with sheet-size correction), scale-text and dimension detection
-  pdf/ingest.py          PyMuPDF extraction (vectors, text, colours, annotations, rotation), rendering, OCR, scan preprocessing
+  pdf/ingest.py          PDF extraction (vectors, text, colours, annotations, rotation), rendering, OCR, scan preprocessing
+  pdf/reader.py          PDF reader on pypdfium2 (PDFium, Apache-2.0 / BSD-3-Clause)
+  pdf/writer.py          vector sheet writer on ReportLab (BSD) for the demo, DXF import and test plans
   vision/green_routes.py green escape-arrow detection: vector pipeline and HSV + skeleton + arrowhead raster pipeline
   vision/walkable.py     free-space extraction, medial-axis skeleton, visibility-graph shortcuts for unmarked drawings
   vision/graphbuild.py   skeleton tracing, gap bridging by geometric continuity, network assembly & simplification

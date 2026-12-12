@@ -80,8 +80,7 @@ def _bezier(p0, p1, p2, p3, n=6):
 
 def read_vector(page) -> dict:
     """Line segments (with line style) and closed outlines from the PDF content stream."""
-    m = page.rotation_matrix
-    tp = lambda p: (float((p * m).x), float((p * m).y))  # noqa: E731
+    tp = lambda p: (float(p[0]), float(p[1]))  # noqa: E731  (reader gives displayed page units)
     segs, shapes = [], []
     for di, d in enumerate(page.get_drawings()):
         st = _style(d)
@@ -111,13 +110,11 @@ def read_vector(page) -> dict:
                     ring = [pts[0]] + _bezier(*pts)
             elif op in ("re", "qu"):
                 if op == "re":
-                    import pymupdf as fitz
-
-                    r = fitz.Rect(it[1]) * m
-                    q = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+                    x0, y0, x1, y1 = it[1]
+                    q = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
                 else:
-                    qq = it[1]
-                    q = [tp(qq.ul), tp(qq.ur), tp(qq.lr), tp(qq.ll)]
+                    ul, ur, ll, lr = it[1]
+                    q = [tp(ul), tp(ur), tp(lr), tp(ll)]
                 rings.append(q + [q[0]])
                 if d.get("color") is not None:
                     for k in range(4):
