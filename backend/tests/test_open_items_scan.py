@@ -18,7 +18,6 @@ import math
 import sys
 from pathlib import Path
 
-import pymupdf as fitz
 import pytest
 
 from evaq.vision import plotplan
@@ -30,10 +29,11 @@ W, H = 1190.0, 842.0
 SKEW = 0.8
 
 
-def _sheet() -> fitz.Document:
-    doc = fitz.open()
-    page = doc.new_page(width=W, height=H)
-    sh = page.new_shape()
+def _sheet():
+    import plotgen
+
+    doc = plotgen.Sheet(W, H)
+    sh = plotgen.Shape(doc.page)
 
     def line(a, b, w=1.0, gray=0.0):
         sh.draw_line(a, b)
@@ -52,7 +52,7 @@ def _sheet() -> fitz.Document:
     for y in (203, 206):
         line((100, y), (500, y), w=0.6, gray=0.45)
     # a building
-    sh.draw_rect(fitz.Rect(700, 230, 900, 350))
+    sh.draw_rect((700, 230, 900, 350))
     sh.finish(color=(0, 0, 0), width=1.0)
     sh.commit()
     return doc

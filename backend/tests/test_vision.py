@@ -1,16 +1,17 @@
 import math
 
-import pymupdf as fitz
 import pytest
 from shapely.geometry import Polygon
 
 from evaq.demo import MPU, demo_model, draw_plant
 from evaq.pdf import ingest
+from evaq.pdf.reader import open_document
+from evaq.pdf.writer import SheetWriter
 from evaq.vision import green_routes, walkable
 
 
 def page_of(data: bytes):
-    return fitz.open(stream=data, filetype="pdf")[0]
+    return open_document(data)[0]
 
 
 @pytest.fixture(scope="module")
@@ -97,9 +98,9 @@ def _scanned_pdf(angle_deg=0.6) -> bytes:
     rng = np.random.default_rng(1)
     img = np.clip(img.astype(int) + rng.normal(0, 6, img.shape), 0, 255).astype(np.uint8)
     ok, png = cv2.imencode(".png", img)
-    doc = fitz.open()
-    pg = doc.new_page(width=src.rect.width, height=src.rect.height)
-    pg.insert_image(pg.rect, stream=png.tobytes())
+    doc = SheetWriter()
+    pg = doc.new_page(src.width, src.height)
+    pg.image(0, 0, src.width, src.height, png.tobytes())
     return doc.tobytes()
 
 
@@ -111,7 +112,7 @@ def test_scanned_drawing_ingest_preprocess_and_detect(tmp_path):
     # no text layer: without OCR the engineer must calibrate by hand; with Tesseract installed the scale
     # statement can be read from the image, but it is only ever a suggestion until confirmed
     assert info["calibration"].status == ("suggested" if ingest.ocr_available() else "uncalibrated")
-    page = fitz.open(str(f))[0]
+    page = open_document(str(f))[0]
     img, z = ingest.render_page(page, 120)
     out, meta = ingest.preprocess_scan(img)
     assert abs(meta["skew_deg"] - 0.6) < 0.3 or abs(meta["skew_deg"] + 0.6) < 0.3
@@ -119,3 +120,16 @@ def test_scanned_drawing_ingest_preprocess_and_detect(tmp_path):
     assert r["method"] == "raster"
     assert r["stats"]["arrowheads"] >= 20
     assert r["stats"]["edges"] >= 8
+
+
+def test_walkable_generation_is_repeatable():
+    """The suggested walkways must be the same on every run and every computer (medial-axis tie-breaks
+    used to be random, so edge counts and anchors could change between runs)."""
+    page = page_of(draw_plant("A", arrows=False))
+    out = []
+    for _ in range(3):
+        m = demo_model("A")
+        m.nodes, m.edges, m.zones = [], [], []
+        r = walkable.generate(page, m, MPU)
+        out.append(([(n["id"], n["x"], n["y"]) for n in r["nodes"]], [(e["a"], e["b"]) for e in r["edges"]]))
+    assert out[0] == out[1] == out[2]

@@ -188,7 +188,9 @@ def generate(
     unclassified_mask = ((free_e > 0) & (keep_mask == 0)).astype(np.uint8) * 255
 
     # medial axis on the eroded free space, distances on the uneroded one
-    skel, _ = medial_axis(keep_mask > 0, return_distance=True)
+    # Fixed seed: medial_axis breaks ties at random, so without it the suggested walkways (and the
+    # resulting distances) could differ from one run to the next.
+    skel, _ = medial_axis(keep_mask > 0, return_distance=True, rng=0)
     dist_full = cv2.distanceTransform((free > 0).astype(np.uint8), cv2.DIST_L2, 5)
     polys = skeleton_polylines(skel.astype(np.uint8), min_len_px=2)
     polys = prune_spurs(polys, min_spur=max(6.0, 4.0 / m_per_px))

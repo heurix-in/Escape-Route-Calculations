@@ -1,0 +1,154 @@
+name: Windows .exe
+
+# Builds the EVAQ desktop program for Windows on a GitHub-hosted Windows machine:
+#   EVAQ-<version>-windows-x64.zip   one-folder build (unzip, double-click EVAQ.exe)
+#   EVAQ-Setup-<version>.exe         installer (Start menu shortcut, uninstaller), per-user, unsigned
+#   EVAQ-<version>-portable.exe      single-file build (slower first start: it unpacks itself each time)
+#   third-party-inventory.csv        licences of everything inside the build
+# Every run uploads them as the workflow artifact "EVAQ-windows-<version>".
+# A pushed tag v1.2.3 also attaches them to the GitHub Release for that tag.
+
+on:
+  push:
+    branches: [ccr-22425289-k8q625, "evaq-windows-exe*"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Work out the version
+        id: ver
+        run: |
+          $init = Get-Content backend/evaq/__init__.py -Raw
+          $v = [regex]::Match($init, 'APP_VERSION\s*=\s*"([^"]+)"').Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match '^v(\d+\.\d+\.\d+.*)$') { $v = $Matches[1] }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "EVAQ_VERSION=$v" >> $env:GITHUB_ENV
+          Write-Host "Building EVAQ $v"
+
+      - name: Build the screens
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements-dev.txt "pyinstaller>=6.10"
+
+      - name: Run the backend tests
+        working-directory: backend
+        run: python -m pytest -q
+
+      - name: Build EVAQ (one folder)
+        run: |
+          pyinstaller --noconfirm --clean packaging/windows/evaq.spec
+          if (-not (Test-Path dist/EVAQ/EVAQ.exe)) { throw "dist/EVAQ/EVAQ.exe was not built" }
+
+      - name: Third-party licence notices and inventory
+        run: |
+          python packaging/windows/third_party_licenses.py --pyi-workdir build/evaq `
+            --txt packaging/windows/THIRD-PARTY-LICENSES.txt --csv dist/third-party-inventory.csv
+          Copy-Item packaging/windows/THIRD-PARTY-LICENSES.txt dist/EVAQ/_internal/
+
+      - name: Smoke test (one folder)
+        run: python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe
+
+      - name: Zip the one-folder build
+        run: |
+          Compress-Archive -Path dist/EVAQ -DestinationPath "dist/EVAQ-$env:EVAQ_VERSION-windows-x64.zip" -CompressionLevel Optimal
+
+      - name: Build the installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$env:EVAQ_VERSION" "/DSourceDir=$PWD\dist\EVAQ" "/DOutputDir=$PWD\dist" packaging\windows\evaq.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Smoke test (installed copy)
+        run: |
+          $setup = "dist\EVAQ-Setup-$env:EVAQ_VERSION.exe"
+          $dir = "$env:RUNNER_TEMP\EVAQ-installed"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          python packaging/windows/smoke_test.py "$dir\EVAQ.exe"
+          $u = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit code $($u.ExitCode)" }
+          Start-Sleep -Seconds 5
+          if (Test-Path "$dir\EVAQ.exe") { throw "uninstaller left EVAQ.exe behind" }
+          Write-Host "Install, run and uninstall all worked"
+
+      - name: Build EVAQ (single file)
+        env:
+          EVAQ_ONEFILE: "1"
+        run: |
+          pyinstaller --noconfirm --distpath dist/onefile --workpath build/onefile packaging/windows/evaq.spec
+          Move-Item dist/onefile/EVAQ.exe "dist/EVAQ-$env:EVAQ_VERSION-portable.exe"
+
+      - name: Smoke test (single file)
+        run: python packaging/windows/smoke_test.py "dist/EVAQ-$env:EVAQ_VERSION-portable.exe"
+
+      - name: Sizes
+        run: |
+          Get-ChildItem dist -File | ForEach-Object { "{0,-45} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+          "{0,-45} {1,8:N1} MB" -f "dist/EVAQ (unzipped folder)", ((Get-ChildItem dist/EVAQ -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EVAQ-windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/EVAQ-*-windows-x64.zip
+            dist/EVAQ-Setup-*.exe
+            dist/EVAQ-*-portable.exe
+            dist/third-party-inventory.csv
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: EVAQ-windows-*
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          fail_on_unmatched_files: true

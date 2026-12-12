@@ -14,7 +14,6 @@ import os
 import sys
 from pathlib import Path
 
-import pymupdf as fitz
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,6 +22,8 @@ from evaq.engine.routing import calculate
 from evaq.models import Calibration, Destination, Drawing, DrawingModel, Edge, Location, Node, Settings, Zone
 from evaq.vision import green_routes, plotplan
 from evaq import verification
+from evaq.pdf.reader import open_document
+from evaq.pdf.writer import SheetWriter
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools" / "phase2"
 sys.path.insert(0, str(TOOLS))
@@ -265,15 +266,13 @@ def test_arrow_shaft_drawn_over_route_is_not_a_dead_end():
 
 
 def test_muster_symbol_cross_is_not_read_as_route():
-    doc = fitz.open()
-    pg = doc.new_page(width=600, height=400)
-    sh = pg.new_shape()
-    sh.draw_line(fitz.Point(50, 200), fitz.Point(450, 200)); sh.finish(color=GREEN, width=3)
-    c = fitz.Point(470, 200)
-    sh.draw_rect(fitz.Rect(c.x - 12, c.y - 12, c.x + 12, c.y + 12)); sh.finish(color=GREEN, width=2)
-    sh.draw_line(fitz.Point(c.x - 12, c.y - 12), fitz.Point(c.x + 12, c.y + 12))
-    sh.draw_line(fitz.Point(c.x - 12, c.y + 12), fitz.Point(c.x + 12, c.y - 12)); sh.finish(color=GREEN, width=1.2)
-    sh.commit()
+    w = SheetWriter()
+    pg = w.new_page(600, 400)
+    pg.line((50, 200), (450, 200), color=GREEN, width=3)
+    cx, cy = 470, 200
+    pg.rect(cx - 12, cy - 12, cx + 12, cy + 12, color=GREEN, width=2)
+    pg.path([[(cx - 12, cy - 12), (cx + 12, cy + 12)], [(cx - 12, cy + 12), (cx + 12, cy - 12)]], color=GREEN, width=1.2)
+    doc = open_document(w.tobytes())
     g = green_routes.detect_vector(doc[0])
     pos = {n["id"]: (n["x"], n["y"]) for n in g["nodes"]}
     for e in g["edges"]:
@@ -283,13 +282,11 @@ def test_muster_symbol_cross_is_not_read_as_route():
 
 
 def test_roads_read_from_parallel_kerb_lines():
-    doc = fitz.open()
-    pg = doc.new_page(width=800, height=500)
-    sh = pg.new_shape()
-    for y in (200, 230):                     # two kerb lines 30 pt apart = 10.6 m at 1:1000 on A1-equivalent mpu
-        sh.draw_line(fitz.Point(50, y), fitz.Point(750, y))
-    sh.finish(color=(0.3, 0.3, 0.3), width=0.6)
-    sh.commit()
+    w = SheetWriter()
+    pg = w.new_page(800, 500)
+    # two kerb lines 30 pt apart = 10.6 m at 1:1000 on A1-equivalent mpu
+    pg.path([[(50, y), (750, y)] for y in (200, 230)], color=(0.3, 0.3, 0.3), width=0.6)
+    doc = open_document(w.tobytes())
     mpu = 0.35278
     vec = plotplan.read_vector(doc[0])
     roads = plotplan.find_roads(vec["segs"], mpu, [])

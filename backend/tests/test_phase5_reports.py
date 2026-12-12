@@ -103,9 +103,9 @@ def test_unissued_report_is_marked_draft(client, demo):
     t = _docx_text(docx.content)
     assert "DRAFT – NOT ISSUED" in t and "not an approved issue" in t
     pdf = client.get(f"/api/projects/{pid}/reports/pdf", params=q)
-    import pymupdf
+    from evaq.pdf.reader import open_document
 
-    txt = "".join(p.get_text() for p in pymupdf.open(stream=pdf.content, filetype="pdf"))
+    txt = "".join(p.get_text() for p in open_document(pdf.content))
     assert "NOT AN APPROVED ISSUE" in txt and "Document control" in txt
 
 
@@ -162,12 +162,13 @@ def test_issued_report_contents(client, demo):
     rr = client.get(f"/api/projects/{pid}/document").json()["revisions"][0]
     assert rr["snapshot_hash"] in t
     # PDF and Excel carry the same document control
-    import pymupdf
     from openpyxl import load_workbook
+
+    from evaq.pdf.reader import open_document
 
     pdf = client.get(f"/api/projects/{pid}/reports/pdf", params=dict(revision="A"))
     assert pdf.status_code == 200
-    txt = "".join(p.get_text() for p in pymupdf.open(stream=pdf.content, filetype="pdf"))
+    txt = "".join(p.get_text() for p in open_document(pdf.content))
     for s in ("HX-EVQ-CAL-001 Rev A", "APPROVED", "Calculation Input Register", "Assumptions and References Register",
               "Scenario Comparison Matrix", "Annotated Plot Plan", "Action Register", rr["snapshot_hash"]):
         assert s in txt, s

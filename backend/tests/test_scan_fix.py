@@ -18,7 +18,6 @@ import math
 import sys
 from pathlib import Path
 
-import pymupdf as fitz
 import pytest
 from shapely.geometry import LineString, Polygon, box
 
@@ -53,10 +52,11 @@ def _sloping_centre():
     return a, (a[0] + 600 * ux, a[1] + 600 * uy)
 
 
-def _sloping_sheet() -> fitz.Document:
-    doc = fitz.open()
-    page = doc.new_page(width=W, height=H)
-    sh = page.new_shape()
+def _sloping_sheet():
+    import plotgen
+
+    doc = plotgen.Sheet(W, H)
+    sh = plotgen.Shape(doc.page)
 
     def line(a, b, w=1.0):
         sh.draw_line(a, b)
@@ -70,7 +70,7 @@ def _sloping_sheet() -> fitz.Document:
     for s in (-5, 5):
         line((ax + s * nx_, ay + s * ny_), (bx + s * nx_, by + s * ny_))
     # a building with a diagonal hatch must not give sloping roads
-    sh.draw_rect(fitz.Rect(850, 150, 1000, 260))
+    sh.draw_rect((850, 150, 1000, 260))
     sh.finish(color=(0, 0, 0), width=1.0)
     for k in range(0, 250, 12):
         sh.draw_line((850 + max(0, k - 110), 150 + min(k, 110)), (850 + min(k, 150), 150 + max(0, k - 150)))

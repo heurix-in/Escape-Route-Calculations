@@ -16,11 +16,11 @@ import sys
 from pathlib import Path
 
 import ezdxf
-import pymupdf as fitz
 import pytest
 from fastapi.testclient import TestClient
 
 from evaq.cad import dxf_import
+from evaq.pdf.reader import open_document
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "phase2"))
@@ -128,7 +128,7 @@ def test_dxf_upload_record(client, plans):
 
     assert Path(main.store.pdf_path(pid, d["id"])).with_name("source.dxf").read_bytes() == data
     # labels, attributes and dimension text are real text on the page
-    pdf = fitz.open(main.store.pdf_path(pid, d["id"]))
+    pdf = open_document(main.store.pdf_path(pid, d["id"]))
     words = pdf[0].get_text()
     for s in ("UNIT-100 GAS COMPRESSION", "TANK FARM", "CCR / CONTROL BUILDING", "MP-1 MUSTER POINT", "220"):
         assert s in words, s
@@ -136,7 +136,7 @@ def test_dxf_upload_record(client, plans):
 
 def test_off_layer_is_not_drawn(plans):
     pdf_bytes, info = dxf_import.dxf_to_pdf((plans / "plant-b-unmarked.dxf").read_bytes())
-    page = fitz.open(stream=pdf_bytes)[0]
+    page = open_document(pdf_bytes)[0]
     # the off-layer line runs east-west at layout y = 190 m (N 2210); it is red and 0.7 mm wide
     for dr in page.get_drawings():
         c = dr.get("color") or (0, 0, 0)
@@ -168,7 +168,7 @@ def _line_doc(insunits: int, length: float):
 @pytest.mark.parametrize("code,length,metres", [(6, 100.0, 100.0), (4, 100000.0, 100.0), (2, 328.084, 100.0)])
 def test_units_give_true_metres(code, length, metres):
     pdf_bytes, info = dxf_import.dxf_to_pdf(_bytes(_line_doc(code, length)))
-    page = fitz.open(stream=pdf_bytes)[0]
+    page = open_document(pdf_bytes)[0]
     # the longest drawn line, measured on the page and turned into metres with the suggested scale
     longest = 0.0
     for dr in page.get_drawings():
@@ -211,18 +211,17 @@ def test_byblock_colour_nested_blocks_mtext_and_rotated_text():
     msp.add_text("SUBSTATION SS-9", height=2.0, rotation=90).set_placement((120, 0))
     msp.add_line((0, 0), (150, 0), dxfattribs=dict(layer="ROUTE-EGRESS"))
     pdf_bytes, info = dxf_import.dxf_to_pdf(_bytes(doc))
-    page = fitz.open(stream=pdf_bytes)[0]
+    page = open_document(pdf_bytes)[0]
     text = page.get_text()
     assert "UNIT-900" in text and "SEPARATION" in text and "SUBSTATION SS-9" in text
     reds = [d for d in page.get_drawings() if d.get("color") and d["color"][0] > 0.9 and d["color"][1] < 0.1]
     assert reds, "BYBLOCK line inside a red block reference should be red"
     # turned 90 deg: the 10 m inner line is vertical on the page
     (it,) = [i for d in reds for i in d["items"] if i[0] == "l"]
-    assert abs(it[1].x - it[2].x) < 1e-6 and abs(it[1].y - it[2].y) * info["metres_per_page_unit"] == pytest.approx(10, rel=1e-3)
+    assert abs(it[1][0] - it[2][0]) < 1e-6 and abs(it[1][1] - it[2][1]) * info["metres_per_page_unit"] == pytest.approx(10, rel=1e-3)
     # rotated text runs up the page
-    spans = [s for b in page.get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]
-             if "SS-9" in s["text"]]
-    assert spans
+    spans = [ln for ln in page.text_lines() if "SS-9" in ln["text"]]
+    assert spans and all(ln["dir"][1] < -0.99 for ln in spans)
     assert info["escape_layer_entities"] == 1  # layer name contains EGRESS
 
 

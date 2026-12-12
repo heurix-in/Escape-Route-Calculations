@@ -1,8 +1,8 @@
 """PDF ingestion: page inventory, vector/text/image extraction, rendering.
 
-All returned coordinates are in *displayed page units* – PyMuPDF's unrotated
-extraction coordinates are transformed with ``page.rotation_matrix`` so they
-match the rendered image (pixel / zoom) and PDF.js' default viewport.
+All returned coordinates are in *displayed page units* (origin top-left, y down, the page's
+/Rotate applied) so they match the rendered image (pixel / zoom) and PDF.js' default viewport.
+PDF access goes through :mod:`evaq.pdf.reader` (PDFium via pypdfium2).
 """
 from __future__ import annotations
 
@@ -12,21 +12,20 @@ from typing import Optional
 
 import cv2
 import numpy as np
-import pymupdf as fitz
 
 from ..calibration import detect_paper_size, suggestions
 from ..models import DrawingMeta, PageInfo
+from .reader import Document, Page, PdfError, open_document
 
 GREEN_HUE = (0.20, 0.47)  # fraction of hue circle (~72°–170°)
 
 
-def open_pdf(path: str) -> fitz.Document:
-    doc = fitz.open(path)
-    if not doc.is_pdf:
-        raise ValueError("Uploaded file is not a PDF")
-    if doc.page_count == 0:
-        raise ValueError("PDF has no pages")
-    return doc
+def open_pdf(path) -> Document:
+    """Open a PDF file (path or bytes). Raises ValueError when it is not a readable PDF or has no pages."""
+    try:
+        return open_document(path)
+    except PdfError as ex:
+        raise ValueError(str(ex)) from None
 
 
 def is_green(rgb) -> bool:
@@ -38,24 +37,13 @@ def is_green(rgb) -> bool:
     return GREEN_HUE[0] <= h <= GREEN_HUE[1] and s >= 0.35 and v >= 0.25
 
 
-def _tp(m: fitz.Matrix, p) -> tuple[float, float]:
-    q = fitz.Point(p) * m
-    return (q.x, q.y)
-
-
-def page_info(page: fitz.Page) -> PageInfo:
+def page_info(page: Page) -> PageInfo:
     drawings = page.get_drawings()
-    words = page.get_text("words")
-    images = page.get_images(full=True)
+    n_words = page.word_count()
+    images = page.image_rects()
     green = sum(1 for d in drawings if is_green(d.get("color")) or is_green(d.get("fill")))
     area = page.rect.width * page.rect.height
-    img_cover = 0.0
-    for img in images:
-        try:
-            for r in page.get_image_rects(img[0]):
-                img_cover += abs(r.width * r.height)
-        except Exception:
-            pass
+    img_cover = sum(abs(r.width * r.height) for r in images)
     is_raster = (len(drawings) < 20 and img_cover > 0.5 * area) or (len(drawings) == 0 and len(images) > 0)
     return PageInfo(
         index=page.number,
@@ -63,27 +51,17 @@ def page_info(page: fitz.Page) -> PageInfo:
         height=page.rect.height,
         rotation=page.rotation,
         vector_count=len(drawings),
-        text_count=len(words),
+        text_count=n_words,
         image_count=len(images),
         green_vector_count=green,
         is_raster=bool(is_raster),
     )
 
 
-def extract_page(page: fitz.Page, max_paths: int = 60000) -> dict:
+def extract_page(page: Page, max_paths: int = 60000) -> dict:
     """Vector paths, line segments, text and annotations in displayed page units."""
-    m = page.rotation_matrix
-    texts = []
-    for b in page.get_text("dict").get("blocks", []):
-        for line in b.get("lines", []):
-            spans = line.get("spans", [])
-            txt = " ".join(s["text"] for s in spans).strip()
-            if not txt:
-                continue
-            r = fitz.Rect(line["bbox"]) * m
-            color = spans[0].get("color", 0) if spans else 0
-            texts.append(dict(text=txt, bbox=[r.x0, r.y0, r.x1, r.y1], size=spans[0].get("size", 0) if spans else 0,
-                              color="#%06x" % color, dir=list(line.get("dir", (1, 0)))))
+    texts = [dict(text=t["text"], bbox=list(t["bbox"]), size=t["size"], color=t["color"], dir=list(t["dir"]))
+             for t in page.text_lines()]
     paths = []
     segments = []
     for i, d in enumerate(page.get_drawings()):
@@ -93,18 +71,17 @@ def extract_page(page: fitz.Page, max_paths: int = 60000) -> dict:
         for it in d["items"]:
             op = it[0]
             if op == "l":
-                a, b = _tp(m, it[1]), _tp(m, it[2])
+                a, b = it[1], it[2]
                 items.append(("l", [a, b]))
                 segments.append((a[0], a[1], b[0], b[1]))
             elif op == "c":
-                pts = [_tp(m, p) for p in it[1:5]]
-                items.append(("c", pts))
+                items.append(("c", list(it[1:5])))
             elif op == "re":
-                r = fitz.Rect(it[1]) * m
-                items.append(("re", [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]))
+                x0, y0, x1, y1 = it[1]
+                items.append(("re", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))
             elif op == "qu":
-                q = it[1]
-                items.append(("qu", [_tp(m, q.ul), _tp(m, q.ur), _tp(m, q.lr), _tp(m, q.ll)]))
+                ul, ur, ll, lr = it[1]
+                items.append(("qu", [ul, ur, lr, ll]))
         color = d.get("color")
         fill = d.get("fill")
         paths.append(dict(
@@ -113,17 +90,14 @@ def extract_page(page: fitz.Page, max_paths: int = 60000) -> dict:
             fill=list(fill) if fill else None,
             width=d.get("width") or 0,
             closed=bool(d.get("closePath")),
-            rect=list(fitz.Rect(d["rect"]) * m),
+            rect=list(d["rect"]),
             green=is_green(color) or is_green(fill),
         ))
-    annots = []
-    for a in page.annots() or []:
-        r = a.rect * m
-        annots.append(dict(type=a.type[1], content=(a.info or {}).get("content", ""), rect=[r.x0, r.y0, r.x1, r.y1]))
+    annots = page.annotations()
     return dict(texts=texts, paths=paths, segments=segments, annotations=annots)
 
 
-def render_page(page: fitz.Page, dpi: float = 150) -> tuple[np.ndarray, float]:
+def render_page(page: Page, dpi: float = 150) -> tuple[np.ndarray, float]:
     """Render to a BGR image. Returns (image, zoom) where pixel = page_unit × zoom."""
     zoom = dpi / 72.0
     # guard against enormous sheets
@@ -131,20 +105,14 @@ def render_page(page: fitz.Page, dpi: float = 150) -> tuple[np.ndarray, float]:
     longest = max(page.rect.width, page.rect.height) * zoom
     if longest > max_px:
         zoom *= max_px / longest
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    if pix.n == 1:
-        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    else:
-        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    return np.ascontiguousarray(img), zoom
+    return page.render(zoom), zoom
 
 
 REV_RE = re.compile(r"\bREV(?:ISION)?\.?\s*[:#]?\s*([A-Z]?\d{0,2}[A-Z]?)\b", re.IGNORECASE)
 DWG_RE = re.compile(r"\b(?:DWG|DRAWING)\s*(?:NO|NUMBER|#)\.?\s*[:]?\s*([A-Z0-9][A-Z0-9\-_/.]{3,})", re.IGNORECASE)
 
 
-def detect_meta(doc: fitz.Document, page: fitz.Page, texts: list[dict]) -> DrawingMeta:
+def detect_meta(doc: Document, page: Page, texts: list[dict]) -> DrawingMeta:
     md = doc.metadata or {}
     rev = ""
     dwg = ""
@@ -249,7 +217,7 @@ def ingest(path: str) -> dict:
     return dict(pages=pages, default_page=best, **analysis)
 
 
-def analyse_page(doc: fitz.Document, index: int) -> dict:
+def analyse_page(doc: Document, index: int) -> dict:
     page = doc[index]
     ex = extract_page(page)
     texts = ex["texts"]
@@ -280,7 +248,9 @@ def page_png(path: str, index: int, dpi: float = 110, max_px: Optional[int] = No
     zoom = dpi / 72
     if max_px:
         zoom = min(zoom, max_px / max(page.rect.width, page.rect.height))
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    data = pix.tobytes("png")
+    img = page.render(zoom)
+    ok, png = cv2.imencode(".png", img)
     doc.close()
-    return data
+    if not ok:
+        raise ValueError("Could not encode the page image")
+    return png.tobytes()
