@@ -11,6 +11,20 @@ relationships (SFPE-style):
   at every door / gate; persons that cannot enter queue FIFO.
 
 Streams from different locations merge naturally where routes share segments.
+
+Timing (Phase 1 integrity rework): every person carries an exact clock.
+Movement left over when a segment ends is carried into the next segment
+within the same time step, and segment entries are scheduled at exact times
+(``entry = max(ready, next free slot of the link, next free slot of the
+door)``), so results do not depend on how a walkway is subdivided and converge
+as the time step is reduced. The time step only controls how often the
+crowd density (and so walking speed) is re-evaluated. Density is evaluated
+over whole *links* – chains of segments joined at plain pass-through nodes
+with the same kind and width – not over individual drawing segments.
+
+Everybody is accounted for: persons without a viable route are reported as
+stranded, and a total clearance time is only given when everybody reached a
+destination.
 Outputs distinguish:
 
 1. individual free-flow travel time (from the routing engine),
@@ -19,8 +33,9 @@ Outputs distinguish:
 """
 from __future__ import annotations
 
+import heapq
 import math
-from collections import defaultdict, deque
+from collections import defaultdict
 from typing import Optional
 
 from ..calibration import require_confirmed
@@ -58,6 +73,8 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     persons = []
     loc_info = {}
     excluded_people = 0
+    provisional_locs: list[str] = []
+    planned_dest: dict[str, int] = defaultdict(int)
     arcs: dict[tuple, dict] = {}
     for order, loc in enumerate(model.locations):
         r = route_location(net, loc, model, settings, ov, with_alternatives=False, keep_path=True)
@@ -68,11 +85,16 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
             destination_id=r.get("destination_id"), destination_name=r.get("destination_name"),
             free_flow_travel_s=r.get("travel_time_s"),
             free_flow_total_s=(round(free - r.get("pre_movement_s", 0) + start, 2) if free is not None else None),
-            start_time_s=round(start, 2), arrivals=[],
+            start_time_s=round(start, 2), arrivals=[], flags=list(r.get("flags", [])),
         )
+        if "provisional" in r.get("flags", []):
+            provisional_locs.append(loc.id)
         if "node_path" not in r:
             excluded_people += loc.personnel
+            loc_info[loc.id]["stranded"] = loc.personnel
+            loc_info[loc.id]["reason"] = "; ".join(w for w in r.get("warnings", []) if w) or r["status"]
             continue
+        planned_dest[r["destination_id"]] += loc.personnel
         profile = resolve_profile(loc.category, settings)
         path = r["node_path"]
         route = []
@@ -106,97 +128,124 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
             route.append(dict(key=key, free_speed=(c.distance_m / move_t) if move_t > 1e-9 else 1e3,
                               dwell=c.delay_s))
         for _ in range(loc.personnel):
-            persons.append(dict(loc=loc.id, route=route, idx=0, s=0.0, state="start", t_ready=start, arrival=None,
-                                dest=r["destination_id"]))
+            persons.append(dict(loc=loc.id, route=route, idx=0, s=0.0, state="ready", clock=start, arrival=None,
+                                dest=r["destination_id"], ready_since=start))
+
+    # ---- links: chains of arcs through plain pass-through nodes -------------
+    link_of = _build_links(G, arcs, nodes)
+    links: dict[tuple, dict] = {}
+    for k, a in arcs.items():
+        lk = link_of[k]
+        L = links.setdefault(lk, dict(arcs=[], length_m=0.0, eff_width_m=a["eff_width_m"], first=lk))
+        L["arcs"].append(k)
+        L["length_m"] += a["length_m"]
+        L["eff_width_m"] = min(L["eff_width_m"], a["eff_width_m"])
+    entry_door: dict[tuple, str] = {}
+    for p in persons:
+        prev_link = None
+        for i, seg in enumerate(p["route"]):
+            lk = link_of[seg["key"]]
+            seg["link"] = lk
+            seg["entry"] = lk != prev_link
+            seg["door"] = arcs[p["route"][i - 1]["key"]]["door"] if i > 0 else None
+            if seg["entry"] and seg["door"]:
+                entry_door[lk] = seg["door"]
+            prev_link = lk
 
     # ---- simulation ---------------------------------------------------------
     dt = cs.dt_s
-    tokens = {k: 1.0 for k in arcs}
-    door_tokens = {a["door"]: 1.0 for a in arcs.values() if a["door"]}
+    next_free_link: dict[tuple, float] = defaultdict(lambda: -INF)
+    next_free_door: dict[str, float] = defaultdict(lambda: -INF)
     door_cap = {a["door"]: a["door_capacity_pps"] for a in arcs.values() if a["door"]}
-    queues: dict[tuple, deque] = defaultdict(deque)
-    on_arc: dict[tuple, int] = defaultdict(int)
-    stats = {k: dict(max_queue=0, wait_ps=0.0, entered=0, peak_flow=0.0, first_entry=None, last_entry=None) for k in arcs}
-    entries_window: dict[tuple, deque] = defaultdict(deque)
-    timeline = []
+    on_link: dict[tuple, int] = defaultdict(int)
+    stats = {lk: dict(max_queue=0, wait_ps=0.0, entered=0, entries=[]) for lk in links}
     t = 0.0
-    remaining = len(persons)
-    next_sample = 0.0
-    arrived = 0
-    while remaining > 0 and t <= cs.max_time_s:
-        # refill flow capacity
-        for k, a in arcs.items():
-            cap = a["capacity_pps"]
-            tokens[k] = INF if math.isinf(cap) else min(tokens[k] + cap * dt, max(1.0, cap * dt))
-        for dn, c in door_cap.items():
-            door_tokens[dn] = min(door_tokens[dn] + c * dt, max(1.0, c * dt))
-        # release persons whose start / dwell time has elapsed into queues
-        for p in persons:
-            if p["state"] in ("start", "dwell") and p["t_ready"] <= t + 1e-9:
-                key = p["route"][p["idx"]]["key"]
-                queues[key].append(p)
-                p["state"] = "queued"
-                p["q_since"] = t
-        # admit from queues (FIFO)
-        for key, q in queues.items():
-            a = arcs[key]
-            while q:
-                if tokens[key] < 1.0:
-                    break
-                dn = _prev_door(q[0], arcs)
-                if dn and door_tokens[dn] < 1.0:
-                    break
-                p = q.popleft()
-                tokens[key] -= 0 if math.isinf(tokens[key]) else 1.0
-                if dn:
-                    door_tokens[dn] -= 1.0
-                st = stats[key]
-                st["wait_ps"] += t - p["q_since"]
-                st["entered"] += 1
-                st["first_entry"] = t if st["first_entry"] is None else st["first_entry"]
-                st["last_entry"] = t
-                entries_window[key].append(t)
-                p["state"] = "moving"
-                p["s"] = 0.0
-                on_arc[key] += 1
-            st = stats[key]
-            st["max_queue"] = max(st["max_queue"], len(q))
-            w = entries_window[key]
-            while w and w[0] < t - 10.0:
-                w.popleft()
-            if w:
-                st["peak_flow"] = max(st["peak_flow"], len(w) / 10.0)
-        # move
-        for p in persons:
-            if p["state"] != "moving":
+    active = list(range(len(persons)))
+    arrivals_all: list[float] = []
+    seq = 0
+    while active and t < cs.max_time_s - 1e-9:
+        t_end = min(t + dt, cs.max_time_s)
+        dens = dict(on_link)  # density snapshot at the start of the step
+        heap = []
+        for i in active:
+            heap.append((persons[i]["clock"], seq, i))
+            seq += 1
+        heapq.heapify(heap)
+        still: list[int] = []
+        waiting: dict[tuple, int] = defaultdict(int)
+        while heap:
+            c, _, i = heapq.heappop(heap)
+            p = persons[i]
+            if c >= t_end - 1e-12:
+                still.append(i)
                 continue
             seg = p["route"][p["idx"]]
             key = seg["key"]
             a = arcs[key]
+            if p["state"] == "ready":
+                e = c
+                if seg["entry"]:
+                    cap = arcs[links[seg["link"]]["first"]]["capacity_pps"]
+                    e = max(e, next_free_link[seg["link"]])
+                dn = seg["door"]
+                if dn:
+                    e = max(e, next_free_door[dn])
+                if e >= t_end - 1e-12:
+                    waiting[seg["link"]] += 1
+                    still.append(i)
+                    continue
+                if seg["entry"]:
+                    next_free_link[seg["link"]] = e + (0.0 if math.isinf(cap) else 1.0 / cap)
+                if dn:
+                    next_free_door[dn] = e + 1.0 / door_cap[dn]
+                if seg["entry"]:
+                    st = stats[seg["link"]]
+                    st["entered"] += 1
+                    st["wait_ps"] += e - p["ready_since"]
+                    st["entries"].append(e)
+                p["state"] = "moving"
+                p["s"] = 0.0
+                p["clock"] = e
+                on_link[seg["link"]] += 1
+                heapq.heappush(heap, (e, seq, i))
+                seq += 1
+                continue
+            # moving: walk until the end of the arc or the end of the step
             v = seg["free_speed"]
             if cs.use_density_speed and not a["connector"] and a["kind"] != "ladder":
-                D = on_arc[key] / (a["length_m"] * a["eff_width_m"])
+                L = links[seg["link"]]
+                others = max(0, dens.get(seg["link"], 0) - 1)
+                D = others / (L["length_m"] * L["eff_width_m"])
                 if D > 0.54:
                     v = min(v, max(0.05, a["k"] * (1 - 0.266 * D)))
-            p["s"] += v * dt
-            if p["s"] >= a["length_m"]:
-                on_arc[key] -= 1
-                overshoot = (p["s"] - a["length_m"]) / v
+            rem = a["length_m"] - p["s"]
+            if c + rem / v <= t_end + 1e-12:
+                tf = c + rem / v
+                on_link[seg["link"]] -= 1
                 p["idx"] += 1
+                done = tf + seg["dwell"]
                 if p["idx"] >= len(p["route"]):
                     p["state"] = "done"
-                    p["arrival"] = t + dt - overshoot + seg["dwell"]
-                    remaining -= 1
-                    arrived += 1
-                else:
-                    p["state"] = "dwell"
-                    p["t_ready"] = t + dt - overshoot + seg["dwell"]
-        t += dt
-        if t >= next_sample:
-            timeline.append(dict(t=round(t, 1), evacuated=arrived, remaining=remaining))
-            next_sample += 5.0
+                    p["arrival"] = done
+                    arrivals_all.append(done)
+                    continue
+                p["state"] = "ready"
+                p["clock"] = done
+                p["ready_since"] = done
+                heapq.heappush(heap, (done, seq, i))
+                seq += 1
+            else:
+                p["s"] += v * (t_end - c)
+                p["clock"] = t_end
+                still.append(i)
+        for lk, n in waiting.items():
+            stats[lk]["max_queue"] = max(stats[lk]["max_queue"], n)
+        active = [i for i in still if persons[i]["state"] != "done"]
+        t = t_end
 
-    unfinished = remaining
+    unfinished = len(active)
+    stranded = excluded_people
+    population = len(persons) + stranded
     for p in persons:
         if p["arrival"] is not None:
             loc_info[p["loc"]]["arrivals"].append(p["arrival"])
@@ -204,6 +253,9 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     loc_results = []
     for li in loc_info.values():
         arr = li.pop("arrivals")
+        li.setdefault("stranded", 0)
+        li["evacuated"] = len(arr)
+        li["not_finished"] = (li["personnel"] - li["stranded"] - len(arr)) if li["stranded"] == 0 else 0
         if arr:
             li["congested_mean_s"] = round(sum(arr) / len(arr), 1)
             li["congested_max_s"] = round(max(arr), 1)
@@ -213,51 +265,95 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
         loc_results.append(li)
 
     bottlenecks = []
-    for k, st in stats.items():
-        a = arcs[k]
+    for lk, st in stats.items():
+        L = links[lk]
+        a = arcs[L["first"]]
         if a["connector"] or st["entered"] == 0:
             continue
-        cap = a["capacity_pps"] if not a["door"] else min(a["capacity_pps"], a["door_capacity_pps"])
+        dn = entry_door.get(lk)
+        cap = a["capacity_pps"] if not dn else min(a["capacity_pps"], door_cap[dn])
+        ent = sorted(st["entries"])
+        peak, j = 0.0, 0
+        for i2, x in enumerate(ent):
+            while ent[j] < x - 10.0:
+                j += 1
+            peak = max(peak, (i2 - j + 1) / 10.0)
+        edge_ids = []
+        for k in L["arcs"]:
+            if arcs[k]["edge_id"] not in edge_ids:
+                edge_ids.append(arcs[k]["edge_id"])
         bottlenecks.append(dict(
-            edge_id=a["edge_id"], kind=a["kind"], label=a["label"], door=a["door"], width_m=round(a["width_m"], 2),
-            effective_width_m=round(a["eff_width_m"], 2), capacity_pps=round(cap, 3) if not math.isinf(cap) else None,
+            edge_id=a["edge_id"], edge_ids=edge_ids, kind=a["kind"], label=a["label"], door=dn,
+            width_m=round(a["width_m"], 2), effective_width_m=round(L["eff_width_m"], 2),
+            length_m=round(L["length_m"], 2),
+            capacity_pps=round(cap, 3) if not math.isinf(cap) else None,
             persons=st["entered"], max_queue=st["max_queue"], total_wait_person_s=round(st["wait_ps"], 1),
-            mean_wait_s=round(st["wait_ps"] / st["entered"], 1), peak_flow_pps=round(st["peak_flow"], 2),
+            mean_wait_s=round(st["wait_ps"] / st["entered"], 1), peak_flow_pps=round(peak, 2),
             min_passage_time_s=round(st["entered"] / cap, 1) if cap and not math.isinf(cap) else None,
-            queue_formed=st["max_queue"] > 0,
+            queue_formed=st["max_queue"] > 0 or st["wait_ps"] > 1e-6,
         ))
     bottlenecks.sort(key=lambda b: -b["total_wait_person_s"])
 
-    dest_load = defaultdict(int)
+    arrivals_by_dest: dict[str, list[float]] = defaultdict(list)
     for p in persons:
         if p["arrival"] is not None:
-            dest_load[p["dest"]] += 1
+            arrivals_by_dest[p["dest"]].append(p["arrival"])
     dest_report = []
     for d in model.destinations:
-        n = dest_load.get(d.id, 0)
-        dest_report.append(dict(destination_id=d.id, name=d.name, persons=n, capacity=d.capacity,
-                                over_capacity=d.capacity is not None and n > d.capacity))
+        arr = sorted(arrivals_by_dest.get(d.id, []))
+        n = len(arr)
+        planned = planned_dest.get(d.id, 0)
+        cap = d.capacity
+        dest_report.append(dict(
+            destination_id=d.id, name=d.name, persons=n, assigned=planned, capacity=cap,
+            remaining_capacity=(cap - n) if cap is not None else None,
+            utilisation_pct=round(100.0 * n / cap, 1) if cap else None,
+            over_capacity=cap is not None and max(n, planned) > cap,
+            capacity_reached_at_s=round(arr[cap - 1], 1) if cap is not None and 0 < cap <= n else None,
+            last_arrival_s=round(arr[-1], 1) if arr else None,
+        ))
 
-    arrivals = [p["arrival"] for p in persons if p["arrival"] is not None]
+    arrivals = sorted(arrivals_all)
+    evacuated = len(arrivals)
+    complete = stranded == 0 and unfinished == 0
+    provisional = bool(provisional_locs)
     warnings = list(net.warnings)
+    if provisional:
+        warnings.insert(0, "PROVISIONAL – simulation uses routes that rely on unverified geometry or an unconfirmed "
+                           "network connection (" + ", ".join(provisional_locs) + "); not a final engineering result")
+    if stranded:
+        warnings.append(f"{stranded} of {population} persons have no viable route (stranded) – "
+                        "evacuation is INCOMPLETE and no total clearance time is given")
     if unfinished:
-        warnings.append(f"{unfinished} persons had not reached a destination within {cs.max_time_s:g} s")
-    if excluded_people:
-        warnings.append(f"{excluded_people} persons excluded – no viable route from their starting location")
+        warnings.append(f"{unfinished} persons had not reached a destination within {cs.max_time_s:g} s – "
+                        "evacuation is INCOMPLETE")
     for d in dest_report:
         if d["over_capacity"]:
-            warnings.append(f"Destination '{d['name']}' receives {d['persons']} persons > capacity {d['capacity']}")
+            warnings.append(f"Destination '{d['name']}' receives {max(d['persons'], d['assigned'])} persons > capacity {d['capacity']}")
     free_max = max((li["free_flow_total_s"] for li in loc_results if li["free_flow_total_s"] is not None), default=None)
+    last = arrivals[-1] if arrivals else None
+    status = ("COMPLETE" if complete else f"INCOMPLETE EVACUATION – {evacuated} of {population} evacuated")
+    if provisional:
+        status = "PROVISIONAL · " + status
     return dict(
         model="mesoscopic hydraulic flow model (speed–density, specific-flow capacity, FIFO queues)",
+        engine_timing="exact per-person clocks; density re-evaluated every time step",
         parameters=cs.model_dump(),
-        population=len(persons),
-        evacuated=len(arrivals),
-        excluded_persons=excluded_people,
-        clearance_time_s=round(max(arrivals), 1) if arrivals else None,
+        population=population,
+        routed_persons=len(persons),
+        evacuated=evacuated,
+        stranded_persons=stranded,
+        excluded_persons=stranded,
+        not_finished_persons=unfinished,
+        complete=complete,
+        provisional=provisional,
+        provisional_locations=provisional_locs,
+        status=status,
+        clearance_time_s=round(last, 1) if (complete and last is not None) else None,
+        evacuated_clearance_time_s=round(last, 1) if last is not None else None,
         free_flow_max_s=free_max,
         mean_arrival_s=round(sum(arrivals) / len(arrivals), 1) if arrivals else None,
-        timeline=timeline,
+        timeline=_timeline(arrivals, population),
         locations=loc_results,
         bottlenecks=bottlenecks,
         destinations=dest_report,
@@ -265,9 +361,79 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     )
 
 
-def _prev_door(p, arcs) -> Optional[str]:
-    """Door node the person is passing when entering the current arc (= head of previous arc)."""
-    if p["idx"] == 0:
-        return None
-    prev = arcs[p["route"][p["idx"] - 1]["key"]]
-    return prev["door"]
+def _timeline(arrivals: list[float], population: int, step: float = 5.0) -> list[dict]:
+    """Evacuated / remaining counts every ``step`` seconds, ending exactly at the last arrival.
+
+    The final point always equals the final head count, so the graph reconciles
+    with the summary.
+    """
+    out = [dict(t=0.0, evacuated=0, remaining=population)]
+    if not arrivals:
+        return out
+    last = arrivals[-1]
+    j = 0
+    t = step
+    while t < last - 1e-9:
+        while j < len(arrivals) and arrivals[j] <= t + 1e-9:
+            j += 1
+        out.append(dict(t=round(t, 1), evacuated=j, remaining=population - j))
+        t += step
+    out.append(dict(t=round(last, 1), evacuated=len(arrivals), remaining=population - len(arrivals)))
+    return out
+
+
+def _build_links(G, arcs: dict, nodes: dict) -> dict:
+    """Group arcs into links: chains joined at plain pass-through nodes.
+
+    A node is pass-through when it has exactly two neighbours in the network,
+    is not a door, gate or other special node, and the two arcs meeting there
+    are of the same kind and width. Splitting a walkway into many drawing
+    segments therefore does not change the area used for crowd density.
+    """
+    parent = {k: k for k in arcs}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def plain(v):
+        n = nodes.get(v)
+        if n is not None and n.type not in ("junction", "node", None, ""):
+            return False
+        if G.nodes[v].get("kind") not in ("node", "virtual"):
+            return False
+        # neighbours over real route arcs (access legs of starting points / alternatives do not split a walkway)
+        nb = {w for w in G.successors(v) if not G.edges[v, w].get("connector")}
+        nb |= {w for w in G.predecessors(v) if not G.edges[w, v].get("connector")}
+        return len(nb) == 2
+
+    by_tail = defaultdict(list)
+    for (u, v) in arcs:
+        by_tail[u].append((u, v))
+    for (u, v), a in arcs.items():
+        if a["connector"] or not plain(v):
+            continue
+        for (v2, w) in by_tail.get(v, []):
+            if w == u:
+                continue
+            b = arcs[(v2, w)]
+            if b["connector"] or b["kind"] != a["kind"] or abs(b["width_m"] - a["width_m"]) > 1e-9 or a["door"]:
+                continue
+            ra, rb = find((u, v)), find((v2, w))
+            if ra != rb:
+                parent[rb] = ra
+    # the link id is its upstream-most arc (an arc with no linked predecessor)
+    roots: dict = {}
+    has_pred = set()
+    for (u, v), a in arcs.items():
+        for (v2, w) in by_tail.get(v, []):
+            if find((v2, w)) == find((u, v)) and w != u:
+                has_pred.add((v2, w))
+    for k in arcs:
+        r = find(k)
+        if k not in has_pred and r not in roots:
+            roots[r] = k
+    return {k: roots.get(find(k), find(k)) for k in arcs}
+

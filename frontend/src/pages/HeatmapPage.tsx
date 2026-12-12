@@ -96,7 +96,7 @@ export default function HeatmapPage() {
                       <Bar dataKey="m">{hist.map((h, i) => <Cell key={i} fill={h.color} />)}</Bar></BarChart>
                   </ResponsiveContainer>
                 </div>
-                <div className="text-[12px] text-slate-600 mt-1">Max {fmt(heat.max_s)} s · {heat.unreachable_samples} sample points without a valid route <span className="inline-block w-3 h-3 rounded-sm align-middle" style={{ background: bandColor(null, bands) }} /></div>
+                <div className="text-[12px] text-slate-600 mt-1">{heat.provisional && <Badge tone="warn">Provisional</Badge>} Max {fmt(heat.max_s)} s · {heat.unreachable_samples} sample points without a valid route <span className="inline-block w-3 h-3 rounded-sm align-middle" style={{ background: bandColor(null, bands) }} /></div>
               </>
             ) : <p className="text-[12px] text-slate-500">Confirm calibration and verify the network, then calculate.</p>}
             {heat?.warnings.slice(0, 5).map((w, i) => <div key={i} className="text-[11px] text-amber-700">• {w}</div>)}

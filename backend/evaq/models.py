@@ -100,6 +100,11 @@ class Edge(BaseModel):
     closed: bool = Field(False, description="Simulated closure (blocked)")
     label: str = ""
     needs_review: bool = False
+    allow_zone_crossing: bool = Field(
+        False,
+        description="Engineer confirmation that this segment may pass through an obstacle/restricted zone "
+        "(e.g. a walkway over a pipe rack). Without it, a segment crossing such a zone is excluded.",
+    )
 
 
 class Zone(BaseModel):
@@ -123,6 +128,11 @@ class Location(BaseModel):
     assigned_destination: Optional[str] = None
     start_delay_s: float = 0.0
     notes: str = ""
+    attach_edge: Optional[str] = Field(
+        None,
+        description="Engineer-confirmed route segment this location connects to. When set, only this segment is "
+        "used for the access leg and the automatic connection check is skipped.",
+    )
 
 
 DestinationCategory = Literal[
@@ -145,6 +155,9 @@ class Destination(BaseModel):
     available: bool = True
     accessible: bool = Field(True, description="Accessible for mobility-impaired personnel")
     notes: str = ""
+    attach_edge: Optional[str] = Field(
+        None, description="Engineer-confirmed route segment this destination connects to (skips automatic choice)."
+    )
 
 
 class DrawingModel(BaseModel):
@@ -289,6 +302,16 @@ class Settings(BaseModel):
     include_proposed: bool = Field(False, description="Allow unverified (proposed) geometry – results flagged provisional")
     respect_direction: bool = True
     snap_tolerance_m: float = 10.0
+    connection_check: bool = Field(
+        True,
+        description="Compare the route from the nearest network connection with routes from other segments inside "
+        "the snap tolerance; flag the result when the chosen connection is much shorter (possible drawing gap).",
+    )
+    connection_shortcut_tolerance_m: float = 10.0
+    connection_shortcut_ratio: float = 0.25
+    zone_crossing_tolerance_m: float = Field(
+        0.05, description="Length of a segment allowed inside an obstacle/restricted zone before it is excluded."
+    )
     alternatives_k: int = 3
     heat_bands: list[HeatBand] = Field(default_factory=default_heat_bands, min_length=1)
     heat_step_m: float = 2.0

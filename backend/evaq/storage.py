@@ -10,6 +10,7 @@ Layout::
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,17 @@ from typing import Optional
 from .models import Drawing, DrawingModel, Project
 
 _lock = threading.RLock()
+
+
+def run_content_hash(run: dict) -> str:
+    """SHA-256 of a run record (excluding its own hash), canonical JSON."""
+    body = {k: v for k, v in run.items() if k != "content_hash"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def verify_run(run: dict) -> bool:
+    """True when the record has a content hash and it still matches the record."""
+    return bool(run.get("content_hash")) and run["content_hash"] == run_content_hash(run)
 
 
 def now() -> str:
@@ -131,8 +143,15 @@ class Store:
 
     # -- runs ------------------------------------------------------------------
     def save_run(self, pid: str, run: dict) -> dict:
+        """Store a calculation / simulation run once. Runs are immutable records:
+        an existing run file is never overwritten, and a content hash is stored so
+        any later change to the record can be detected (see ``verify_run``)."""
         run.setdefault("id", new_id("r"))
-        self._write(self._p(pid) / "runs" / f"{run['id']}.json", run)
+        path = self._p(pid) / "runs" / f"{run['id']}.json"
+        if path.exists():
+            raise ValueError(f"Run {run['id']} already exists – runs are immutable")
+        run["content_hash"] = run_content_hash(run)
+        self._write(path, run)
         return run
 
     def get_run(self, pid: str, rid: str) -> dict:

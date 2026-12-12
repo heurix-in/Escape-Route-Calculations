@@ -54,6 +54,18 @@ def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict
     return w
 
 
+def destination_allowed(dest, profile_id: str, category: str) -> bool:
+    """Accessibility rule shared by routing, simulation and the heatmap.
+
+    Mobility-limited personnel (by category or by the resolved speed profile,
+    including a global profile override) may only be sent to destinations
+    marked accessible.
+    """
+    if profile_id in MOBILITY_LIMITED or category in MOBILITY_LIMITED:
+        return bool(dest.accessible)
+    return True
+
+
 def _sink_graph(net: Network, targets: list[str]) -> nx.DiGraph:
     H = net.G.copy(as_view=False)
     H.add_node(SINK)
@@ -219,9 +231,8 @@ def route_location(
     for d in model.destinations:
         if not d.available or d.id in overrides.unavailable_destinations:
             continue
-        if profile.id in MOBILITY_LIMITED or loc.category in MOBILITY_LIMITED:
-            if not d.accessible:
-                continue
+        if not destination_allowed(d, profile.id, loc.category):
+            continue
         a = net.attachments.get(d.id)
         if a and a.graph_node:
             available.append(d.id)
@@ -292,6 +303,7 @@ def route_location(
     if info["provisional"] or att.outside_walkable:
         res["flags"].append("provisional")
         res["warnings"].append("Route relies on unverified (proposed) geometry or an unverified start area")
+    _connection_check(net, loc, att, res, reach, base_w, profile, settings, nodes_by_id)
 
     crit = settings.criteria
     exceeds = []
@@ -352,6 +364,60 @@ def route_location(
     return res
 
 
+def _connection_check(net: Network, loc: Location, att, res: dict, reach: list[str], base_w, profile,
+                      settings: Settings, nodes_by_id) -> None:
+    """Compare the chosen network connection with other segments inside the snap tolerance.
+
+    Snapping a start point to the nearest segment can silently create a
+    shortcut when the drawing has a gap (e.g. the nearest segment belongs to a
+    different walkway that is not connected where it looks connected). For each
+    other segment within the snap tolerance the route is recomputed; when the
+    route through the chosen connection is much shorter than through another
+    nearby segment, the result is flagged and marked provisional until an
+    engineer confirms the connection (``Location.attach_edge``).
+    """
+    res["connection_check"] = dict(
+        status="confirmed" if att.confirmed else ("single_candidate" if not att.alternatives else "checked"),
+        chosen_edge_id=att.edge_id, access_leg_m=round(att.distance_m, 2), alternatives=[],
+    )
+    if att.confirmed or not att.alternatives or not settings.connection_check:
+        return
+    chosen = res["distance_m"]
+    tol_m, ratio = settings.connection_shortcut_tolerance_m, settings.connection_shortcut_ratio
+    sinks = [f"destination:{t}" for t in reach]
+    for k, (_alt_v, eid2, d2) in enumerate(att.alternatives, 1):
+        src2 = f"location_alt:{loc.id}#{k}"
+        if src2 not in net.G:
+            continue
+        lengths2, paths2 = nx.single_source_dijkstra(net.G, src2, weight=base_w)
+        reached = [t for t in sinks if t in lengths2]
+        entry = dict(edge_id=eid2, access_leg_m=round(d2, 2), distance_m=None)
+        res["connection_check"]["alternatives"].append(entry)
+        if not reached:
+            continue
+        t2 = min(reached, key=lambda t: lengths2[t])
+        alt_dist = describe_path(net, net.G, paths2[t2], profile, settings, nodes_by_id)["distance_m"]
+        entry["distance_m"] = alt_dist
+        margin = max(tol_m, ratio * max(alt_dist, chosen))
+        if alt_dist - chosen > margin:
+            entry["finding"] = "chosen_connection_much_shorter"
+            if "connection_check_required" not in res["flags"]:
+                res["flags"].append("connection_check_required")
+            if "provisional" not in res["flags"]:
+                res["flags"].append("provisional")
+            res["warnings"].append(
+                f"Connection check required: the route uses the nearest segment {att.edge_id} ({att.distance_m:.1f} m away) "
+                f"and is {chosen:.1f} m, but connecting to segment {eid2} ({d2:.1f} m away) gives {alt_dist:.1f} m. "
+                "The short route may cross a drawing gap – confirm the connection. Result is PROVISIONAL."
+            )
+        elif chosen - alt_dist > margin:
+            # Conservative direction (nearest connection gives the longer route): recorded for review, not flagged.
+            entry["finding"] = "chosen_connection_longer_conservative"
+    res["connection_check"]["status"] = (
+        "review_required" if "connection_check_required" in res["flags"] else "checked"
+    )
+
+
 def summarize(results: list[dict], model: DrawingModel) -> dict:
     ok = [r for r in results if r.get("total_time_s") is not None]
     times = [r["total_time_s"] for r in ok]
@@ -368,6 +434,7 @@ def summarize(results: list[dict], model: DrawingModel) -> dict:
         exceeding_criteria=sum(1 for r in results if "exceeds_criteria" in r["flags"]),
         single_route_dependent=sum(1 for r in results if r["single_route_dependent"]),
         provisional=sum(1 for r in results if "provisional" in r["flags"]),
+        connection_check_required=sum(1 for r in results if "connection_check_required" in r["flags"]),
         personnel_without_route=sum(r["personnel"] for r in results if r.get("total_time_s") is None),
     )
 
@@ -406,12 +473,35 @@ def calculate(
             segments_used=len(net.used_edges),
             segments_excluded=net.excluded_edges,
             proposed_segments_used=sorted(net.proposed_edges & net.used_edges),
+            diagnostics=net.diagnostics,
         ),
-        warnings=net.warnings,
+        warnings=net.warnings + _capacity_warnings(results, model),
         assumptions=assumptions,
         summary=summarize(results, model),
+        destinations=destination_loads(results, model),
         results=results,
     )
+
+
+def destination_loads(results: list[dict], model: DrawingModel) -> list[dict]:
+    """Personnel assigned to each destination by the free-flow routes, against its capacity."""
+    load: dict[str, int] = {}
+    for r in results:
+        if r.get("destination_id") and r.get("total_time_s") is not None:
+            load[r["destination_id"]] = load.get(r["destination_id"], 0) + r["personnel"]
+    out = []
+    for d in model.destinations:
+        n = load.get(d.id, 0)
+        out.append(dict(destination_id=d.id, name=d.name, assigned=n, capacity=d.capacity,
+                        remaining_capacity=(d.capacity - n) if d.capacity is not None else None,
+                        utilisation_pct=round(100.0 * n / d.capacity, 1) if d.capacity else None,
+                        over_capacity=d.capacity is not None and n > d.capacity))
+    return out
+
+
+def _capacity_warnings(results: list[dict], model: DrawingModel) -> list[str]:
+    return [f"Destination '{d['name']}' is assigned {d['assigned']} persons > capacity {d['capacity']}"
+            for d in destination_loads(results, model) if d["over_capacity"]]
 
 
 def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> list[str]:
@@ -423,6 +513,10 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
         f"Route optimisation objective: minimum estimated {'travel time' if settings.objective == 'time' else 'distance'}.",
         f"Destination selection: {'nearest available valid destination' if settings.destination_mode == 'nearest' else 'user-assigned destination (nearest used if unavailable)'}.",
         f"Starting locations connect to the route network by a straight access leg (≤ {settings.snap_tolerance_m:g} m) that does not cross obstacle or restricted zones.",
+        "Every route segment is checked against obstacle and restricted zones on its level; segments passing through "
+        "one are excluded unless confirmed by the engineer.",
+        "Where a starting location lies within the snap tolerance of more than one segment, the route from each is "
+        "compared; much shorter routes via the nearest connection are flagged PROVISIONAL (possible drawing gap).",
         "Only confirmed route segments are used." if not settings.include_proposed else
         "Unverified (proposed) segments permitted – affected results are flagged PROVISIONAL and are not final engineering results.",
         "Escape-arrow directions are respected." if settings.respect_direction else "Segment direction restrictions ignored.",
@@ -466,6 +560,11 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
         f"destination:{d.id}"
         for d in model.destinations
         if d.available and d.id not in ov.unavailable_destinations and f"destination:{d.id}" in net.G
+        and destination_allowed(d, profile.id, category)
+    ]
+    excluded_inaccessible = [
+        d.id for d in model.destinations
+        if d.available and d.id not in ov.unavailable_destinations and not destination_allowed(d, profile.id, category)
     ]
     pre = sum(v for _, v in pre_movement_delays(settings)) if include_pre_movement else 0.0
     R = net.G.reverse(copy=False)
@@ -501,14 +600,31 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
         out.append(dict(edge_id=d["edge_id"], level=net.level_of.get(u, "L0"), points=pts, values=vals,
                         directed=back is None, provisional=bool(d.get("provisional"))))
     finite = [x for s in out for x in s["values"] if x is not None]
+    provisional_segments = sorted({s_["edge_id"] for s_ in out if s_["provisional"]})
+    provisional = bool(provisional_segments) or bool(net.proposed_edges & net.used_edges)
+    warnings = list(net.warnings)
+    if provisional:
+        warnings.insert(0, "PROVISIONAL – heatmap includes unverified (proposed) route segments: "
+                           + ", ".join(provisional_segments[:10]) + ("…" if len(provisional_segments) > 10 else ""))
+    if excluded_inaccessible:
+        warnings.append(f"Destinations not accessible for '{profile.id}' personnel excluded: " + ", ".join(excluded_inaccessible))
+    if not sources:
+        warnings.append(f"No available destination is accessible and connected for '{profile.id}' personnel – "
+                        "no travel times shown")
     return dict(
         category=profile.id,
+        requested_category=category,
         include_pre_movement=include_pre_movement,
         bands=[b.model_dump() for b in settings.heat_bands],
         segments=out,
         max_s=max(finite) if finite else None,
         unreachable_samples=sum(1 for s in out for x in s["values"] if x is None),
-        warnings=net.warnings,
+        destinations_used=[x.split(":", 1)[1] for x in sources],
+        destinations_excluded_inaccessible=excluded_inaccessible,
+        provisional=provisional,
+        provisional_segments=provisional_segments,
+        model_hash=model_hash(model),
+        warnings=warnings,
     )
 
 

@@ -101,5 +101,5 @@ export interface CalcRun {
   warnings: string[]; assumptions: string[]; summary: RunSummary; results: RouteResult[];
 }
 export interface HeatSegment { edge_id: string; level: string; points: number[][]; values: (number | null)[]; directed: boolean; provisional: boolean }
-export interface Heatmap { category: string; bands: HeatBand[]; segments: HeatSegment[]; max_s: number | null; unreachable_samples: number; warnings: string[] }
+export interface Heatmap { category: string; bands: HeatBand[]; segments: HeatSegment[]; max_s: number | null; unreachable_samples: number; warnings: string[]; provisional?: boolean; destinations_excluded_inaccessible?: string[] }
 export interface RunListItem { id: string; kind: string; created_at: string; drawing: any; summary: any; label: string; overrides: any }

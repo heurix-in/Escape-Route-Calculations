@@ -45,6 +45,9 @@ def result_rows(run: dict, impacts: dict | None = None) -> list[list]:
 def build_csv(run: dict) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
+    prov = run["summary"].get("provisional", 0)
+    w.writerow([f"# EVAQ results – drawing Rev {run['drawing'].get('revision_label')} – run {run['id']} – model {run['model_hash']}"
+                + (f" – PROVISIONAL: {prov} result(s) rely on unverified geometry or an unconfirmed connection" if prov else "")])
     w.writerow([c for c, _ in RESULT_COLUMNS] + ["Single Route Dependent", "Critical Segments", "Warnings"])
     for r, row in zip(run["results"], result_rows(run)):
         w.writerow(row + [r["single_route_dependent"], " ".join(r["critical_edges"]), " | ".join(r["warnings"])])
@@ -75,9 +78,19 @@ def build_xlsx(ctx: dict) -> bytes:
     ws = wb.active
     ws.title = "Summary"
     sm = run["summary"]
+    basis = ctx.get("report_basis") or {}
+    any_prov = bool(sm.get("provisional")) or bool(sim and sim.get("provisional"))
     info = [
+        ("Status", "PROVISIONAL – contains results based on unverified geometry or an unconfirmed connection"
+         if any_prov else "Results based on verified geometry"),
         ("Project", p.info.name), ("Facility", p.info.facility), ("Project number", p.info.project_number),
-        ("Drawing", d.filename), ("Revision", d.revision_label), ("Run ID", run["id"]), ("Run time (UTC)", run["created_at"]),
+        ("Drawing", d.filename), ("Revision", basis.get("revision_label", d.revision_label)), ("Run ID", run["id"]),
+        ("Run record hash", run.get("content_hash")), ("Run time (UTC)", run["created_at"]),
+        ("Simulation", f"{sim['id']} – {sim.get('status', '')}" if sim else "not included"),
+        ("Simulation population / evacuated / stranded",
+         f"{sim['population']} / {sim['evacuated']} / {sim.get('stranded_persons', 0)}" if sim else "–"),
+        ("Simulation total clearance time (s)",
+         (sim["clearance_time_s"] if sim.get("complete", True) else "not given – incomplete evacuation") if sim else "–"),
         ("Engine", f"{run['engine']['name']} {run['engine']['version']}"), ("Model hash", run["model_hash"]),
         ("Calibration", f"{run['calibration']['method']} {run['calibration']['metres_per_unit']:.6f} m/unit ({run['calibration']['confidence']})"),
     ] + [(k.replace("_", " ").capitalize(), v) for k, v in sm.items()]
@@ -118,9 +131,16 @@ def build_xlsx(ctx: dict) -> bytes:
     _sheet(wb, "Speed Parameters", ["Profile", "Horizontal", "Stair up", "Stair down", "Ladder", "Ramp"],
            [[v["name"], v["horizontal"], v["stair_up"], v["stair_down"], v["ladder"], v.get("ramp")] for v in s["speed_profiles"].values()])
     if sim:
-        _sheet(wb, "Congestion", ["Location", "Persons", "Start (s)", "Free-flow (s)", "Congested mean (s)", "Congested last (s)", "Delay (s)"],
-               [[l["name"], l["personnel"], l["start_time_s"], l.get("free_flow_total_s"), l.get("congested_mean_s"),
-                 l.get("congested_max_s"), l.get("congestion_delay_s")] for l in sim["locations"]])
+        _sheet(wb, "Congestion", ["Location", "Persons", "Evacuated", "Stranded", "Start (s)", "Free-flow (s)",
+                                  "Congested mean (s)", "Congested last (s)", "Delay (s)", "Status"],
+               [[l["name"], l["personnel"], l.get("evacuated"), l.get("stranded", 0), l["start_time_s"], l.get("free_flow_total_s"),
+                 l.get("congested_mean_s"), l.get("congested_max_s"), l.get("congestion_delay_s"),
+                 ("PROVISIONAL" if "provisional" in l.get("flags", []) else "") + (" STRANDED" if l.get("stranded") else "")]
+                for l in sim["locations"]])
+        _sheet(wb, "Muster Capacity", ["Destination", "Assigned", "Arrived", "Capacity", "Remaining", "Utilisation (%)",
+                                       "Capacity reached (s)", "Over capacity"],
+               [[x["name"], x.get("assigned"), x["persons"], x.get("capacity"), x.get("remaining_capacity"),
+                 x.get("utilisation_pct"), x.get("capacity_reached_at_s"), x["over_capacity"]] for x in sim["destinations"]])
         _sheet(wb, "Bottlenecks", ["Segment", "Door", "Type", "Width (m)", "Eff. width (m)", "Capacity (p/s)", "Persons",
                                    "Max queue", "Total wait (p·s)", "Mean wait (s)", "Peak flow (p/s)"],
                [[b["edge_id"], b["door"], b["kind"], b["width_m"], b["effective_width_m"], b["capacity_pps"], b["persons"],
@@ -133,7 +153,8 @@ def build_xlsx(ctx: dict) -> bytes:
                  r.get("previous_time_s"), r.get("revised_time_s"), r.get("delta_time_s"), r.get("pct_change"),
                  r.get("previous_destination"), r.get("revised_destination"), "; ".join(r["reasons"])] for r in cmp["results"]["rows"]],
                {12: 80})
-    _sheet(wb, "Assumptions", ["Assumption"], [[a] for a in run["assumptions"]] + [["WARNING: " + w] for w in run["warnings"]], {1: 120})
+    _sheet(wb, "Assumptions", ["Assumption"], [[a] for a in run["assumptions"]] + [["WARNING: " + w] for w in run["warnings"]]
+           + ([["SIMULATION WARNING: " + w] for w in sim["warnings"]] if sim else []), {1: 120})
     _sheet(wb, "Audit Trail", ["Time (UTC)", "Action", "Detail"], [[a["at"], a["action"], a.get("detail", "")] for a in ctx.get("audit", [])], {3: 100})
     buf = io.BytesIO()
     wb.save(buf)

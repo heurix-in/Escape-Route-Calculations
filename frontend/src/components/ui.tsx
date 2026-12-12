@@ -188,6 +188,7 @@ export function StatusBadge({ status, flags = [] }: { status: string; flags?: st
     <span className="inline-flex gap-1 flex-wrap">
       <Badge tone={tone}>{label}</Badge>
       {prov && <Badge tone="warn">Provisional</Badge>}
+      {flags.includes("connection_check_required") && <Badge tone="warn">Check connection</Badge>}
       {flags.includes("single_route_dependency") && <Badge tone="purple">Single route</Badge>}
     </span>
   );

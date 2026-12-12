@@ -10,6 +10,14 @@ Rules enforced here (and reported, never silently patched):
 * Starting locations and destinations connect to the network only by a short
   straight access leg on the same level, within the snap tolerance, that does
   not cross an obstacle or restricted zone.
+* Every route segment (not only access legs) is checked against obstacle and
+  restricted zones on its level; a segment passing through one is excluded
+  unless the engineer has confirmed it (``Edge.allow_zone_crossing``).
+* Possible drawing gaps are reported: segment ends that stop within the snap
+  tolerance of another segment without being connected to it, and starting
+  locations that could attach to more than one segment (the alternative
+  connections are kept so routing can compare them – see
+  ``routing.connection_check``).
 """
 from __future__ import annotations
 
@@ -43,6 +51,9 @@ class Attachment:
     projection: Optional[tuple[float, float]] = None
     problem: Optional[str] = None
     outside_walkable: bool = False
+    confirmed: bool = False  # engineer-confirmed connection (attach_edge)
+    # other segments within the snap tolerance: (alt graph node, edge id, distance m)
+    alternatives: list[tuple[str, str, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -56,6 +67,7 @@ class Network:
     excluded_edges: dict[str, str]
     used_edges: set[str]
     proposed_edges: set[str]
+    diagnostics: dict = field(default_factory=dict)
 
 
 def _polyline(model_nodes, e) -> list[tuple[float, float]]:
@@ -157,6 +169,25 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                 f"Segment {e.id} ({e.kind}) joins levels {la}→{lb}; only stairs, ladders and ramps may connect levels – excluded"
             )
             continue
+        if la == lb and not e.allow_zone_crossing and blocking.get(la):
+            seg = LineString(_polyline(nodes, e))
+            hit = None
+            for z, _pz, poly in blocking[la]:
+                inner = poly.buffer(-0.01 / mpu) if poly.area > 0 else poly
+                if inner.is_empty:
+                    continue
+                inside_m = seg.intersection(inner).length * mpu
+                if inside_m > settings.zone_crossing_tolerance_m:
+                    hit = (z, inside_m)
+                    break
+            if hit:
+                z, inside_m = hit
+                excluded[e.id] = f"passes through {z.kind} zone '{z.label or z.id}' ({inside_m:.1f} m inside)"
+                warnings.append(
+                    f"Segment {e.id} passes through {z.kind} zone '{z.label or z.id}' for {inside_m:.1f} m – excluded "
+                    "(confirm the segment as allowed to cross the zone if it is a real walkway, e.g. a bridge)"
+                )
+                continue
         if e.status == "proposed":
             proposed_edges.add(e.id)
         eligible.append(e)
@@ -170,8 +201,9 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         edge_lines[e.id] = (LineString(pts), pts, nodes[e.a].level if nodes[e.a].level == nodes[e.b].level else None)
 
     snap_units = settings.snap_tolerance_m / mpu
+    eid_edge = {e.id: e for e in eligible}
 
-    def attach(pid: str, x: float, y: float, level: str, kind: str):
+    def attach(pid: str, x: float, y: float, level: str, kind: str, attach_edge: Optional[str] = None):
         P = Point(x, y)
         for _z, pz, _poly in blocking.get(level, []):
             if pz.contains(P):
@@ -182,10 +214,13 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         for eid, (ls, pts, lvl) in edge_lines.items():
             if lvl != level:
                 continue
+            if attach_edge and eid != attach_edge:
+                continue
             d = ls.distance(P)
             if d <= snap_units:
                 cands.append((d, eid))
         cands.sort()
+        valid = []  # unblocked candidates: (d, eid, s, proj)
         for d, eid in cands[:8]:
             ls, pts, _ = edge_lines[eid]
             s = ls.project(P)
@@ -193,22 +228,54 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             leg = LineString([(x, y), (proj.x, proj.y)]) if d > 1e-9 else None
             if leg is not None and any(pz.intersects(leg) and not poly.touches(leg) for _z, pz, poly in blocking.get(level, [])):
                 continue
+            valid.append((d, eid, s, proj))
+        if valid:
+            d, eid, s, proj = valid[0]
             vnode = f"{kind[:3]}:{pid}@{eid}"
             splits.setdefault(eid, []).append((s, vnode))
-            attachments[pid] = Attachment(
-                pid, kind, vnode, edge_id=eid, distance_m=d * mpu, projection=(proj.x, proj.y), outside_walkable=outside
+            att = Attachment(
+                pid, kind, vnode, edge_id=eid, distance_m=d * mpu, projection=(proj.x, proj.y), outside_walkable=outside,
+                confirmed=bool(attach_edge),
             )
+            # Keep the other candidate connections (one per segment) so the route from each can be compared.
+            if kind == "location" and not attach_edge and settings.connection_check:
+                chosen_ends = {(nodes[x].x, nodes[x].y) for x in (eid_edge[eid].a, eid_edge[eid].b)}
+                for k, (d2, eid2, s2, p2) in enumerate(valid[1:], 1):
+                    if eid2 == eid:
+                        continue
+                    # nearest point of the other segment is a shared end of the chosen segment: same walkway
+                    if any(math.dist((p2.x, p2.y), q) * mpu < 0.01 for q in chosen_ends) and (
+                        {eid_edge[eid2].a, eid_edge[eid2].b} & {eid_edge[eid].a, eid_edge[eid].b}
+                    ):
+                        continue
+                    alt_v = f"lal:{pid}#{k}@{eid2}"
+                    splits.setdefault(eid2, []).append((s2, alt_v))
+                    att.alternatives.append((alt_v, eid2, d2 * mpu))
+            attachments[pid] = att
             return
-        if cands:
+        if attach_edge and attach_edge not in edge_lines:
+            problem = f"confirmed connection segment '{attach_edge}' is not a usable route segment"
+        elif attach_edge and not cands:
+            problem = f"confirmed connection segment '{attach_edge}' is more than {settings.snap_tolerance_m:g} m away"
+        elif cands:
             problem = "access to nearest route segment blocked by obstacle/restricted zone"
         else:
             problem = f"no verified route segment within {settings.snap_tolerance_m:g} m on level {level}"
         attachments[pid] = Attachment(pid, kind, None, problem=problem, outside_walkable=outside)
 
     for loc in model.locations:
-        attach(loc.id, loc.x, loc.y, loc.level, "location")
+        attach(loc.id, loc.x, loc.y, loc.level, "location", loc.attach_edge)
     for dst in model.destinations:
-        attach(dst.id, dst.x, dst.y, dst.level, "destination")
+        attach(dst.id, dst.x, dst.y, dst.level, "destination", dst.attach_edge)
+
+    diagnostics = _gap_diagnostics(model, nodes, eligible, edge_lines, mpu, settings, snap_units)
+    for g in diagnostics["possible_gaps"][:20]:
+        warnings.append(
+            f"Possible drawing gap: segment end at node {g['node_id']} stops {g['gap_m']:.1f} m from segment "
+            f"{g['near_edge_id']} without connecting to it – check the route network"
+        )
+    if len(diagnostics["possible_gaps"]) > 20:
+        warnings.append(f"… {len(diagnostics['possible_gaps']) - 20} further possible drawing gaps not listed")
 
     # --- arcs -------------------------------------------------------------
     d_delays = settings.delays
@@ -306,6 +373,13 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             leg["geom"] = [(src.x, src.y), pos[att.graph_node]]
             leg["head"] = att.graph_node
             _add_arc(G, node_id, att.graph_node, leg)
+            for k, (alt_v, eid2, dist_m) in enumerate(att.alternatives, 1):
+                alt_node = f"location_alt:{pid}#{k}"
+                pos[alt_node] = (src.x, src.y)
+                level_of[alt_node] = src.level
+                G.add_node(alt_node, kind="location_alt", ref=pid)
+                _add_arc(G, alt_node, alt_v, dict(leg, edge_id=f"access_alt:{pid}#{k}", plan_len_m=dist_m,
+                                                  geom=[(src.x, src.y), pos[alt_v]], head=alt_v))
         else:
             leg["geom"] = [pos[att.graph_node], (src.x, src.y)]
             leg["head"] = node_id
@@ -317,7 +391,60 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         if att.problem:
             warnings.append(f"{att.kind.title()} {pid}: {att.problem}")
 
-    return Network(G, mpu, pos, level_of, attachments, warnings, excluded, used, proposed_edges)
+    return Network(G, mpu, pos, level_of, attachments, warnings, excluded, used, proposed_edges, diagnostics)
+
+
+def _gap_diagnostics(model, nodes, eligible, edge_lines, mpu, settings, snap_units) -> dict:
+    """Report segment ends that stop close to another segment without joining it.
+
+    A dangling segment end (connected to only one segment) lying within the snap
+    tolerance of a segment it is not connected to is a typical drawing gap: the
+    two were probably meant to join. Ends that serve a starting location or a
+    destination are deliberate terminals and are not reported.
+    """
+    degree: dict[str, int] = {}
+    incident: dict[str, set[str]] = {}
+    adj: dict[str, set[str]] = {}
+    for e in eligible:
+        for n in (e.a, e.b):
+            degree[n] = degree.get(n, 0) + 1
+            incident.setdefault(n, set()).add(e.id)
+        adj.setdefault(e.a, set()).add(e.b)
+        adj.setdefault(e.b, set()).add(e.a)
+    terminals = [(p.x, p.y, p.level) for p in list(model.locations) + list(model.destinations)]
+    term_tol = 0.5 / mpu
+    gaps = []
+    for nid, deg in degree.items():
+        if deg != 1:
+            continue
+        n = nodes[nid]
+        P = Point(n.x, n.y)
+        if any(lv == n.level and math.dist((n.x, n.y), (tx, ty)) <= term_tol for tx, ty, lv in terminals):
+            continue
+        best = None
+        for eid, (ls, _pts, lvl) in edge_lines.items():
+            if lvl != n.level or eid in incident[nid]:
+                continue
+            d = ls.distance(P)
+            if d <= snap_units and d > 1e-9 and (best is None or d < best[0]):
+                best = (d, eid)
+        if best:
+            gaps.append(dict(node_id=nid, near_edge_id=best[1], gap_m=round(best[0] * mpu, 2)))
+    # connected parts of the segment network
+    seen: set[str] = set()
+    parts = 0
+    for start in adj:
+        if start in seen:
+            continue
+        parts += 1
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            stack.extend(adj[u] - seen)
+    return dict(possible_gaps=sorted(gaps, key=lambda g: g["gap_m"]), network_parts=parts)
 
 
 def _add_arc(G: nx.DiGraph, u: str, v: str, data: dict) -> None:

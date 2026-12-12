@@ -17,12 +17,12 @@ from . import ENGINE_NAME, ENGINE_VERSION, calibration as calib
 from .demo import MPU as DEMO_MPU, demo_model, draw_plant
 from .engine.congestion import simulate
 from .engine.network import Overrides
-from .engine.routing import calculate, heatmap, route_from_point
+from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
 from .models import Calibration, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
 from .pdf import ingest
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
-from .storage import Store, new_id, now
+from .storage import Store, new_id, now, verify_run
 
 app = FastAPI(title="EVAQ – Escape Route & Evacuation Time Analysis", version=ENGINE_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -637,6 +637,8 @@ def _run_calc(pid, did, req: CalcRequest) -> dict:
     p, d, m, s, ref = _ctx(pid, did, req.settings)
     run = calculate(m, d.calibration, s, _ov(req), ref, req.location_ids)
     run["kind"] = "calculation"
+    # immutable snapshot of exactly what was calculated (Phase 1: reports are rebuilt from this, never from the live model)
+    run["model_snapshot"] = m.model_dump()
     run["label"] = req.label or ("Closure scenario" if (req.closed_edges or req.closed_nodes or req.unavailable_destinations) else "")
     if req.save:
         store.save_run(pid, run)
@@ -686,12 +688,20 @@ def run_simulation(pid: str, did: str, req: CalcRequest):
     res = simulate(m, d.calibration, s, _ov(req))
     res.update(kind="simulation", created_at=now(), drawing=ref, label=req.label,
                engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
-               summary=dict(population=res["population"], clearance_time_s=res["clearance_time_s"],
+               model_hash=model_hash(m), model_snapshot=m.model_dump(),
+               calibration=d.calibration.model_dump(), settings=s.model_dump(),
+               summary=dict(population=res["population"], evacuated=res["evacuated"],
+                            stranded=res["stranded_persons"], complete=res["complete"],
+                            provisional=res["provisional"], status=res["status"],
+                            clearance_time_s=res["clearance_time_s"],
+                            evacuated_clearance_time_s=res["evacuated_clearance_time_s"],
                             free_flow_max_s=res["free_flow_max_s"]),
                overrides=dict(closed_edges=req.closed_edges, unavailable_destinations=req.unavailable_destinations))
     if req.save:
         store.save_run(pid, res)
-        store.audit(pid, "simulation.run", f"Rev {d.revision_label}: clearance {res['clearance_time_s']} s for {res['population']} persons",
+        store.audit(pid, "simulation.run", f"Rev {d.revision_label}: {res['status']}, clearance "
+                    f"{res['clearance_time_s'] if res['complete'] else 'not given (incomplete)'} s, "
+                    f"{res['evacuated']} of {res['population']} persons evacuated",
                     drawing_id=did, run_id=res["id"])
     return res
 
@@ -799,26 +809,80 @@ def approve(pid: str, did: str):
 # ---------------------------------------------------------------------------
 
 
+def _check_record(rec: dict, what: str) -> None:
+    if rec.get("content_hash") and not verify_run(rec):
+        raise HTTPException(409, f"{what} {rec.get('id')} has been altered since it was saved – it cannot be reported")
+
+
 def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
+    """Assemble a report strictly from one calculation run and the records that belong to it.
+
+    * A report for drawing X may only use a calculation run of drawing X
+      (run_id alone selects the run's own drawing).
+    * A simulation is only included when it belongs to the same drawing and was
+      made from the same model (same model hash) as the run.
+    * Drawings, network images and the heatmap are rebuilt from the run's own
+      model snapshot, settings and calibration – never from the live model – so
+      a report on a stored run always shows what was calculated.
+    """
     p = _404(store.get_project, pid)
-    did = drawing_id or p.active_drawing_id
+    run = _404(store.get_run, pid, run_id) if run_id else None
+    if run is not None and run.get("kind", "calculation") != "calculation":
+        raise HTTPException(409, f"Run {run_id} is a {run.get('kind')} record, not a calculation run")
+    did = drawing_id or (run["drawing"].get("id") if run else None) or p.active_drawing_id
     if not did:
         raise HTTPException(400, "No drawing")
     d = _404(store.get_drawing, pid, did)
-    run = _404(store.get_run, pid, run_id) if run_id else store.latest_run(pid, did)
+    if run is not None and run["drawing"].get("id") != did:
+        raise HTTPException(
+            409,
+            f"Calculation run {run['id']} belongs to drawing Rev {run['drawing'].get('revision_label')} "
+            f"({run['drawing'].get('id')}), not Rev {d.revision_label} ({did}). A report must use a run of its own revision.",
+        )
+    current_hash = model_hash(store.get_model(pid, did))
     if run is None:
-        run = _run_calc(pid, did, CalcRequest(label="Report"))
-    sim = _404(store.get_run, pid, simulation_id) if simulation_id else store.latest_run(pid, did, "simulation")
+        run = store.latest_run(pid, did)
+        if run is not None and run.get("model_hash") != current_hash:
+            run = None  # latest run is stale – the model changed after it was calculated
+        if run is None:
+            run = _run_calc(pid, did, CalcRequest(label="Report"))
+    _check_record(run, "Calculation run")
+    if run.get("model_snapshot") is not None:
+        m = DrawingModel.model_validate(run["model_snapshot"])
+    elif run.get("model_hash") == current_hash:
+        m = store.get_model(pid, did)
+    else:
+        raise HTTPException(409, f"Run {run['id']} has no stored model snapshot and the drawing model has changed since "
+                                 "it was calculated – re-run the calculation to report it")
+    notes: list[str] = []
+    if simulation_id:
+        sim = _404(store.get_run, pid, simulation_id)
+        if sim.get("kind") != "simulation":
+            raise HTTPException(409, f"Record {simulation_id} is not a simulation")
+        if sim["drawing"].get("id") != did:
+            raise HTTPException(409, f"Simulation {sim['id']} belongs to drawing Rev {sim['drawing'].get('revision_label')}, "
+                                     f"not Rev {d.revision_label} – it cannot be included in this report")
+        if sim.get("model_hash") and sim["model_hash"] != run["model_hash"]:
+            raise HTTPException(409, f"Simulation {sim['id']} was made from a different model version than calculation run "
+                                     f"{run['id']} – re-run the simulation for this run")
+    else:
+        sim = store.latest_run(pid, did, "simulation")
+        if sim is not None and sim.get("model_hash") != run["model_hash"]:
+            notes.append("The latest simulation for this drawing was made from a different model version and is not included.")
+            sim = None
+    if sim is not None:
+        _check_record(sim, "Simulation")
     cmp = _404(store.get_comparison, pid, comparison_id) if comparison_id else None
+    if cmp is not None and did not in (cmp["revised"]["id"], cmp["base"]["id"]):
+        raise HTTPException(409, f"Comparison {comparison_id} does not involve drawing Rev {d.revision_label}")
     if cmp is None:
         for c in store.list_comparisons(pid):
             if c["revised"]["id"] == did or c["base"]["id"] == did:
                 cmp = store.get_comparison(pid, c["id"])
                 break
-    m = store.get_model(pid, did)
     hm = None
     try:
-        hm = heatmap(m, d.calibration, p.settings)
+        hm = heatmap(m, Calibration.model_validate(run["calibration"]), Settings.model_validate(run["settings"]))
     except calib.CalibrationError:
         pass
     cbase = None
@@ -827,11 +891,23 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
             cbase = store.get_drawing(pid, cmp["base"]["id"])
         except KeyError:
             cbase = None
+    basis = dict(
+        drawing_id=did, revision_label=run["drawing"].get("revision_label", d.revision_label),
+        run_id=run["id"], run_content_hash=run.get("content_hash"), model_hash=run["model_hash"],
+        simulation_id=sim["id"] if sim else None, simulation_content_hash=sim.get("content_hash") if sim else None,
+        model_snapshot="stored with run" if run.get("model_snapshot") is not None else "live model (hash verified)",
+        notes=notes,
+    )
     return dict(project=p, drawing=d, model=m, run=run, simulation=sim, comparison=cmp, heatmap=hm,
-                pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60),
+                pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60), report_basis=basis,
                 comparison_png=str(store.comparison_png(pid, cmp["id"])) if cmp else None,
                 comparison_base_pdf=store.pdf_path(pid, cbase.id) if cbase else None,
                 comparison_base_page=cbase.page_index if cbase else 0)
+
+
+def _report_name(ctx, ext: str) -> str:
+    rev = ctx["report_basis"]["revision_label"]
+    return f"EVAQ_{ctx['project'].info.project_number or ctx['project'].id}_Rev{rev}_{ctx['run']['id']}.{ext}"
 
 
 @app.get("/api/projects/{pid}/reports/pdf")
@@ -841,8 +917,9 @@ def report_pdf(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str]
 
     ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
     data = build_pdf(ctx)
-    store.audit(pid, "report.pdf", f"Rev {ctx['drawing'].revision_label}, run {ctx['run']['id']}")
-    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.pdf"
+    store.audit(pid, "report.pdf", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", simulation {ctx['simulation']['id']}" if ctx["simulation"] else ""))
+    fn = _report_name(ctx, "pdf")
     return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
@@ -853,7 +930,7 @@ def report_xlsx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str
 
     ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
     data = build_xlsx(ctx)
-    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.xlsx"
+    fn = _report_name(ctx, "xlsx")
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
@@ -863,7 +940,7 @@ def report_csv(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str]
     from .reports.tables import build_csv
 
     ctx = _report_ctx(pid, drawing_id, run_id, None, None)
-    fn = f"EVAQ_results_Rev{ctx['drawing'].revision_label}.csv"
+    fn = f"EVAQ_results_Rev{ctx['report_basis']['revision_label']}_{ctx['run']['id']}.csv"
     return Response(build_csv(ctx["run"]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 

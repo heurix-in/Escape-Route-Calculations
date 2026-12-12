@@ -44,11 +44,17 @@ export default function Simulation() {
     <NeedDrawing>
       <PageHeader title="Evacuation Simulation" subtitle="Population evacuation with congestion: speed–density relation, specific-flow capacity of walkways, stairs and doors, queues and merging streams."
         actions={<Button variant="primary" icon={<Play size={14} />} onClick={run}>Run simulation</Button>} />
+      {sim && (sim.provisional || sim.complete === false) && (
+        <div className="flex flex-wrap gap-2 mb-3">
+          {sim.provisional && <Badge tone="warn">Provisional – unverified geometry or connection</Badge>}
+          {sim.complete === false && <Badge tone="bad">{`Incomplete evacuation – ${sim.evacuated} of ${sim.population} evacuated`}</Badge>}
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
-        <Stat label="Population" value={sim?.population ?? "–"} icon={<Users size={14} />} hint={sim?.excluded_persons ? `${sim.excluded_persons} without route` : undefined} />
+        <Stat label="Population" value={sim?.population ?? "–"} icon={<Users size={14} />} hint={sim ? `${sim.evacuated} evacuated${sim.stranded_persons ?? sim.excluded_persons ? ` · ${sim.stranded_persons ?? sim.excluded_persons} without route` : ""}` : undefined} />
         <Stat label="1 · Max individual free-flow" value={fmt(sim?.free_flow_max_s, 0)} unit="s" icon={<Clock size={14} />} />
         <Stat label="2 · Mean arrival with congestion" value={fmt(sim?.mean_arrival_s, 0)} unit="s" icon={<Activity size={14} />} />
-        <Stat label="3 · Total clearance time" value={fmt(sim?.clearance_time_s, 0)} unit="s" tone="teal" icon={<Timer size={14} />} />
+        <Stat label="3 · Total clearance time" value={sim?.complete === false ? "Incomplete" : fmt(sim?.clearance_time_s, 0)} unit={sim?.complete === false ? undefined : "s"} tone={sim?.complete === false ? "warn" : "teal"} icon={<Timer size={14} />} hint={sim?.complete === false && sim.evacuated_clearance_time_s != null ? `last evacuated person ${fmt(sim.evacuated_clearance_time_s, 0)} s` : undefined} />
         <Stat label="Bottlenecks with queues" value={sim ? sim.bottlenecks.filter((b: any) => b.queue_formed).length : "–"} tone={sim?.bottlenecks.some((b: any) => b.queue_formed) ? "warn" : "ok"} icon={<Activity size={14} />} />
       </div>
       <div className="grid grid-cols-1 xl:grid-cols-[1fr_400px] gap-4 mb-4">

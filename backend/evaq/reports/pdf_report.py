@@ -80,7 +80,12 @@ def _status_label(r):
 def build_pdf(ctx: dict) -> bytes:
     p, d, m, run = ctx["project"], ctx["drawing"], ctx["model"], ctx["run"]
     sim, cmp, hm = ctx.get("simulation"), ctx.get("comparison"), ctx.get("heatmap")
+    basis = ctx.get("report_basis") or {}
+    rev = basis.get("revision_label", d.revision_label)
     s = run["settings"]
+    sim_prov = bool(sim and sim.get("provisional"))
+    any_prov = bool(run["summary"].get("provisional")) or sim_prov or bool(hm and hm.get("provisional"))
+    sim_incomplete = bool(sim and sim.get("complete") is False)
     buf = io.BytesIO()
     title = f"Escape Route & Evacuation Time Analysis – {p.info.name}"
 
@@ -95,8 +100,9 @@ def build_pdf(ctx: dict) -> bytes:
         c.drawString(30 * mm, A4[1] - 9 * mm, title[:110])
         c.setFillColor(colors.HexColor("#475569"))
         c.setFont("Helvetica", 7)
-        c.drawString(15 * mm, 8 * mm, f"{p.info.project_number}  |  Drawing {d.meta.drawing_number or d.filename} Rev {d.revision_label}"
-                                     f"  |  Run {run['id']}  |  {ENGINE_NAME} {ENGINE_VERSION}")
+        c.drawString(15 * mm, 8 * mm, f"{p.info.project_number}  |  Drawing {d.meta.drawing_number or d.filename} Rev {rev}"
+                                     f"  |  Run {run['id']}  |  {ENGINE_NAME} {ENGINE_VERSION}"
+                                     + ("  |  PROVISIONAL" if any_prov else ""))
         c.drawRightString(A4[0] - 15 * mm, 8 * mm, f"Page {doc.page}")
         c.restoreState()
 
@@ -109,20 +115,32 @@ def build_pdf(ctx: dict) -> bytes:
     sm = run["summary"]
     S.append(_kv([
         ("Project", p.info.name), ("Facility", p.info.facility), ("Project number", p.info.project_number),
-        ("Drawing", f"{d.meta.drawing_number or d.filename} – Rev {d.revision_label} ({d.status})"),
+        ("Drawing", f"{d.meta.drawing_number or d.filename} – Rev {rev} ({d.status})"),
         ("Calculation run", f"{run['id']} – {run['created_at']}"),
         ("Starting locations / personnel", f"{sm['total_locations']} / {sm['total_personnel']}"),
         ("Valid routes / no viable route", f"{sm['valid_routes']} / {sm['no_route']}"),
         ("Maximum estimated escape time", _f(sm["max_time_s"], 1, " s")),
         ("Locations exceeding criteria", sm["exceeding_criteria"]),
         ("Single-route-dependent locations", sm["single_route_dependent"]),
-        ("Provisional results (unverified geometry)", sm["provisional"]),
+        ("Provisional results (unverified geometry or connection)", sm["provisional"]),
+        ("Network connections needing confirmation", sm.get("connection_check_required", 0)),
+        ("Population simulation", (sim.get("status") or "–") if sim else "not included"),
         ("Report generated", datetime.now(timezone.utc).isoformat(timespec="seconds")),
     ]))
-    if sm["provisional"]:
+    if any_prov:
         S += [Spacer(1, 4 * mm), Paragraph(
-            "<font color='#DC3545'><b>NOTE:</b> Some results depend on unverified (proposed) route geometry and are "
-            "PROVISIONAL. They must not be used as final engineering results until the geometry is verified.</font>", BODY)]
+            "<font color='#DC3545'><b>PROVISIONAL:</b> Some results depend on unverified (proposed) route geometry or an "
+            "unconfirmed network connection"
+            + (" (route results" + (", population simulation" if sim_prov else "")
+               + (", heatmap" if hm and hm.get("provisional") else "") + ")")
+            + ". They must not be used as final engineering results until the geometry is verified.</font>", BODY)]
+    if sim_incomplete:
+        S += [Spacer(1, 2 * mm), Paragraph(
+            f"<font color='#DC3545'><b>INCOMPLETE EVACUATION:</b> {sim['evacuated']} of {sim['population']} persons reach a "
+            f"destination in the simulation ({sim.get('stranded_persons', 0)} without a viable route, "
+            f"{sim.get('not_finished_persons', 0)} not finished). No total clearance time is given.</font>", BODY)]
+    for n_ in basis.get("notes", []):
+        S += [Spacer(1, 2 * mm), Paragraph(n_, SMALL)]
     S.append(PageBreak())
 
     sec = [0]
@@ -145,7 +163,7 @@ def build_pdf(ctx: dict) -> bytes:
                   ("Rotation", f"{pg.rotation}°"), ("Content", "raster / scanned" if pg.is_raster else f"vector ({pg.vector_count} paths, {pg.text_count} words)"),
                   ("Scale text found", d.meta.scale_text)]))
     H("Drawing Revision")
-    S.append(_kv([("Revision", d.revision_label), ("Revision text on drawing", d.meta.revision_text), ("Status", d.status),
+    S.append(_kv([("Revision", rev), ("Revision text on drawing", d.meta.revision_text), ("Status", d.status),
                   ("Approved", d.approved_at), ("Parent revision", d.parent_id), ("Model version", d.model_version),
                   ("Model hash (SHA-256/16)", run["model_hash"])]))
     H("Scale Calibration")
@@ -256,8 +274,18 @@ def build_pdf(ctx: dict) -> bytes:
     S.append(_table(rows) if len(rows) > 1 else Paragraph("No vertical movement on calculated routes.", BODY))
     H("Congestion Analysis")
     if sim:
-        S.append(Paragraph(f"Model: {sim['model']}. Population {sim['population']}, evacuated {sim['evacuated']}. "
-                           f"Total population clearance time <b>{_f(sim['clearance_time_s'])} s</b> "
+        if sim_prov:
+            S.append(Paragraph("<font color='#DC3545'><b>PROVISIONAL</b> – the simulation uses routes that rely on unverified "
+                               "geometry or an unconfirmed network connection.</font>", BODY))
+        if sim.get("complete", True):
+            clr = f"Total population clearance time <b>{_f(sim['clearance_time_s'])} s</b>"
+        else:
+            clr = (f"<font color='#DC3545'><b>INCOMPLETE EVACUATION – {sim['evacuated']} of {sim['population']} evacuated.</b> "
+                   f"No total clearance time is given; the last evacuated person arrives at "
+                   f"{_f(sim.get('evacuated_clearance_time_s'))} s ({sim.get('stranded_persons', 0)} stranded, "
+                   f"{sim.get('not_finished_persons', 0)} not finished)</font>")
+        S.append(Paragraph(f"Model: {sim['model']}. Simulation {sim['id']} (same model version as run {run['id']}). "
+                           f"Population {sim['population']}, evacuated {sim['evacuated']}. {clr} "
                            f"(maximum individual free-flow time {_f(sim['free_flow_max_s'])} s).", BODY))
         rows = [["Location", "Persons", "Free-flow (s)", "Congested mean (s)", "Congested last (s)", "Congestion delay (s)"]]
         for l in sim["locations"]:
@@ -269,6 +297,12 @@ def build_pdf(ctx: dict) -> bytes:
             rows.append([b["edge_id"] + (f" / door {b['door']}" if b["door"] else ""), b["kind"], _f(b["effective_width_m"], 2),
                          _f(b["capacity_pps"], 2), b["persons"], b["max_queue"], _f(b["mean_wait_s"])])
         S += [Spacer(1, 3), Paragraph("Bottlenecks (ranked by total waiting time)", H2), _table(rows)]
+        rows = [["Destination", "Assigned", "Arrived", "Capacity", "Remaining", "Utilisation", "Capacity reached (s)"]]
+        for dd in sim.get("destinations", []):
+            rows.append([dd["name"], dd.get("assigned", "–"), dd["persons"], _f(dd.get("capacity"), 0),
+                         _f(dd.get("remaining_capacity"), 0), _f(dd.get("utilisation_pct"), 1, " %"),
+                         _f(dd.get("capacity_reached_at_s"))])
+        S += [Spacer(1, 3), Paragraph("Muster point capacity", H2), _table(rows)]
         for w in sim["warnings"][:10]:
             S.append(Paragraph("• " + w, SMALL))
     else:
@@ -304,6 +338,9 @@ def build_pdf(ctx: dict) -> bytes:
             img, z = render.base_image(ctx["pdf_path"], d.page_index)
             render.draw_heatmap(img, hm, m, z)
             S.append(_img(render.to_jpeg(img)))
+            if hm.get("provisional"):
+                S.append(Paragraph("<font color='#DC3545'><b>PROVISIONAL</b> – the heatmap includes unverified route "
+                                   "segments.</font>", SMALL))
             S.append(Paragraph("Bands (visualisation only, not acceptance limits): " + ", ".join(
                 f"<font color='{b['color']}'>■</font> {b['label']}" for b in hm["bands"]) + ". Values exist only on the "
                 "verified route network; open or non-walkable areas are not coloured.", SMALL))
@@ -363,7 +400,10 @@ def build_pdf(ctx: dict) -> bytes:
     if sm["single_route_dependent"]:
         obs.append(f"{sm['single_route_dependent']} location(s) rely on a single escape route; provision of an independent "
                    "alternative route should be reviewed.")
-    if sim and sim.get("clearance_time_s") and sim.get("free_flow_max_s"):
+    if sim and sim.get("complete") is False:
+        obs.append(f"The population simulation is INCOMPLETE: {sim['evacuated']} of {sim['population']} persons reach a "
+                   "destination; no total clearance time can be stated until every person has a viable route.")
+    if sim and sim.get("complete", True) and sim.get("clearance_time_s") and sim.get("free_flow_max_s"):
         obs.append(f"Population clearance time ({sim['clearance_time_s']:.0f} s) vs. longest free-flow time "
                    f"({sim['free_flow_max_s']:.0f} s) indicates the effect of congestion and bottlenecks.")
     if cmp:
@@ -388,7 +428,10 @@ def build_pdf(ctx: dict) -> bytes:
     S.append(Paragraph("Appendix – Calculation Audit Trail", H1))
     settings_hash = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()[:16]
     S.append(_kv([("Calculation engine", f"{run['engine']['name']} {run['engine']['version']}"), ("Run ID", run["id"]),
-                  ("Run timestamp (UTC)", run["created_at"]), ("Drawing ID / revision", f"{d.id} / Rev {d.revision_label}"),
+                  ("Run timestamp (UTC)", run["created_at"]), ("Drawing ID / revision", f"{d.id} / Rev {rev}"),
+                  ("Run record hash (SHA-256)", run.get("content_hash") or "–"),
+                  ("Model used for this report", basis.get("model_snapshot", "–")),
+                  ("Simulation ID / record hash", f"{sim['id']} / {sim.get('content_hash') or '–'}" if sim else "not included"),
                   ("Model version / hash", f"{run['drawing'].get('model_version')} / {run['model_hash']}"),
                   ("Settings hash", settings_hash),
                   ("Segments used / excluded", f"{run['network']['segments_used']} / {len(run['network']['segments_excluded'])}"),
