@@ -1018,12 +1018,8 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
     from . import green_routes
 
     W, H = page.rect.width, page.rect.height
-    if is_raster:
-        from .raster_lines import read_raster
-
-        vec = read_raster(page, dpi=dpi)
-    else:
-        vec = read_vector(page)
+    # scans: the image is read for lines and outlines only when no green routes are found (below)
+    vec = dict(segs=[], shapes=[]) if is_raster else read_vector(page)
     if is_raster:
         texts = group_words(texts)
         excl = raster_sheet_exclusions(page, texts)
@@ -1055,6 +1051,9 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
                                 f"{sum(1 for e in g_edges if e.get('directed'))} with arrow direction")
     else:
         if is_raster:
+            from .raster_lines import read_raster
+
+            vec = read_raster(page, dpi=dpi)
             # scans: lines are a pixel or two off and slightly wavy – looser merge and pairing tolerances
             px = 72.0 / dpi
             roads = find_roads(vec["segs"], mpu, excl, merge_off_tol=SCAN_MERGE_OFF_PX * px,
