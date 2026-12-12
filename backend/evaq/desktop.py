@@ -427,6 +427,7 @@ def run_window(url: str, ui_dir: Path, self_test_dir: Optional[Path] = None, ser
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # target=_blank / window.open -> browser
     if self_test_dir is not None:
         _self_test_downloads(self_test_dir / "downloads")
+    _allow_repeated_downloads(url)
 
     state_file = ui_dir / "window.json"
     state = WindowState.load(state_file)
@@ -479,6 +480,42 @@ def run_window(url: str, ui_dir: Path, self_test_dir: Optional[Path] = None, ser
 # Self-test of the window (build checks only; hidden option --self-test DIR)
 # ---------------------------------------------------------------------------
 
+def _allow_repeated_downloads(app_url: str) -> None:
+    """Let EVAQ's own pages save several files in a row without WebView2 asking each time.
+
+    Chromium asks before a page starts a second download on its own (for example the 3D view saving a
+    recorded video after the recording ends). For EVAQ's own address that question only gets in the way;
+    every download still goes through the Save As box. Other addresses keep WebView2's default.
+    """
+    try:
+        from webview.platforms import edgechromium
+        from Microsoft.Web.WebView2.Core import CoreWebView2PermissionKind, CoreWebView2PermissionState
+    except Exception:  # not the Windows WebView2 backend
+        return
+    if getattr(edgechromium.EdgeChrome, "_evaq_permissions", False):
+        return
+    original = edgechromium.EdgeChrome.on_webview_ready
+
+    def on_permission(sender, args):
+        try:
+            if (args.PermissionKind == CoreWebView2PermissionKind.MultipleAutomaticDownloads
+                    and str(args.Uri).replace("blob:", "", 1).startswith(app_url)):
+                args.State = CoreWebView2PermissionState.Allow
+        except Exception:  # pragma: no cover
+            LOG.exception("permission request not handled")
+
+    def on_webview_ready(self, sender, args):
+        original(self, sender, args)
+        try:
+            if args.IsSuccess:
+                sender.CoreWebView2.PermissionRequested += on_permission
+        except Exception:  # pragma: no cover
+            LOG.exception("could not add the download permission handler")
+
+    edgechromium.EdgeChrome.on_webview_ready = on_webview_ready
+    edgechromium.EdgeChrome._evaq_permissions = True
+
+
 def _self_test_downloads(folder: Path) -> None:
     """In the self-test, save downloads straight into a folder instead of asking with a Save As box."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -494,18 +531,47 @@ def _self_test_downloads(folder: Path) -> None:
     edgechromium.EdgeChrome.on_download_starting = auto_save
 
 
-def _wait_js(window, expr: str, timeout: float, step: float = 0.5):
+def _js(window, expr: str, timeout: float = 20.0):
+    """window.evaluate_js with a time limit (pywebview itself can wait forever for an answer)."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = window.evaluate_js(expr)
+        except Exception as e:
+            box["error"] = e
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        raise TimeoutError(f"no answer from the page within {timeout:.0f} s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _wait_js(window, expr: str, timeout: float, step: float = 0.5, diag: Optional[dict] = None, key: str = ""):
     end = time.time() + timeout
     last = None
     while time.time() < end:
         try:
-            last = window.evaluate_js(expr)
+            last = _js(window, expr, min(20.0, max(1.0, end - time.time())))
             if last:
                 return last
         except Exception as e:  # page still loading
             last = repr(e)
         time.sleep(step)
+    if diag is not None and key:
+        diag[key] = str(last)[:300]
     return None
+
+
+def _safe_js(window, expr: str):
+    try:
+        return _js(window, expr, 10)
+    except Exception as e:
+        return repr(e)
 
 
 def _wait_file(folder: Path, name_part: str, magic: bytes, timeout: float) -> Optional[Path]:
@@ -531,51 +597,58 @@ def _self_test(window, url: str, out: Path, server: Optional[ServerThread]):
 
         res["info"]["renderer"] = getattr(webview, "renderer", None) or ""
         res["info"]["webview2"] = webview2_version()
+        diag = res["info"]
         chk["window_shown"] = bool(window.events.loaded.wait(90))
         chk["page_rendered"] = bool(_wait_js(
             window, "(function(){var r=document.getElementById('root');"
-                    "return !!(r && r.children.length && document.body.innerText.indexOf('EVAQ')>=0);})()", 60))
-        res["info"]["user_agent"] = window.evaluate_js("navigator.userAgent")
+                    "return !!(r && r.children.length && document.body.innerText.indexOf('EVAQ')>=0);})()", 60,
+            diag=diag, key="page_rendered_last"))
+        diag["user_agent"] = _js(window, "navigator.userAgent")
         chk["js_bridge"] = bool(_wait_js(window, "!!(window.pywebview && window.pywebview.api && "
-                                                 "window.pywebview.api.open_external)", 30))
-        chk["link_guard"] = bool(_wait_js(window, "window.__evaqLinkGuard === true", 15))
-        chk["webgl"] = bool(window.evaluate_js(
-            "(function(){var c=document.createElement('canvas');"
-            "return !!(c.getContext('webgl2')||c.getContext('webgl'));})()"))
-        chk["video_recording"] = bool(window.evaluate_js(
-            "typeof MediaRecorder!=='undefined' && (MediaRecorder.isTypeSupported('video/webm;codecs=vp9')||"
-            "MediaRecorder.isTypeSupported('video/webm'))"))
-        chk["file_picker_input"] = bool(window.evaluate_js(
-            "(function(){var i=document.createElement('input');i.type='file';return i.type==='file' && 'files' in i;})()"))
+                                                 "window.pywebview.api.open_external)", 30, diag=diag, key="js_bridge_last"))
+        chk["link_guard"] = bool(_wait_js(window, "window.__evaqLinkGuard === true", 15, diag=diag, key="link_guard_last"))
+        chk["webgl"] = bool(_js(
+            window, "(function(){var c=document.createElement('canvas');"
+                    "return !!(c.getContext('webgl2')||c.getContext('webgl'));})()"))
+        chk["video_recording"] = bool(_js(
+            window, "typeof MediaRecorder!=='undefined' && (MediaRecorder.isTypeSupported('video/webm;codecs=vp9')||"
+                    "MediaRecorder.isTypeSupported('video/webm'))"))
+        chk["file_picker_input"] = bool(_js(
+            window, "(function(){var i=document.createElement('input');i.type='file';return i.type==='file' && 'files' in i;})()"))
 
-        # Demo project, then reports downloaded from inside the window
+        # Demo project, opened in the 3D view
         req = urllib.request.Request(url + "/api/demo", data=b"{}", method="POST",
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=300) as r:
             demo = json.loads(r.read().decode("utf-8"))
         pid, run_id, did = demo["project"]["id"], demo["run_id"], demo["drawings"]["A"]
+        _js(window, "localStorage.setItem('evaq.ctx', JSON.stringify(%s))" % json.dumps(dict(pid=pid, did=did)))
+        window.load_url(url + "/view3d")
+        window.events.loaded.wait(60)
+        chk["view3d_canvas"] = bool(_wait_js(
+            window, "(function(){var c=document.querySelector('canvas');if(!c)return false;"
+                    "return c.width>0 && c.height>0;})()", 90, diag=diag, key="view3d_last"))
+        diag["view3d_page"] = str(_safe_js(window, "location.pathname + ' | canvases: ' + "
+                                                   "document.querySelectorAll('canvas').length"))
+        link_guard_again = _wait_js(window, "window.__evaqLinkGuard === true", 15)
+        chk["link_guard_after_reload"] = bool(link_guard_again)
+
+        # Reports downloaded from inside the window, as a user's clicks on the Reports page would
         dl = out / "downloads"
         click = ("(function(h,n){var a=document.createElement('a');a.href=h;if(n)a.download=n;"
                  "document.body.appendChild(a);a.click();a.remove();return true;})(%s,%s)")
         for kind, magic in (("pdf", b"%PDF"), ("docx", b"PK"), ("xlsx", b"PK")):
             href = f"/api/projects/{pid}/reports/{kind}?run_id={run_id}"
-            window.evaluate_js(click % (json.dumps(href), "null"))
+            _js(window, click % (json.dumps(href), "null"))
             f = _wait_file(dl, f".{kind}", magic, 120)
             chk[f"download_{kind}"] = bool(f)
             if f:
-                res["info"][f"download_{kind}"] = f"{f.name} ({f.stat().st_size} bytes)"
-        window.evaluate_js(
+                diag[f"download_{kind}"] = f"{f.name} ({f.stat().st_size} bytes)"
+        _js(window,
             "(function(){var b=new Blob(['EVAQ blob download'],{type:'text/plain'});var u=URL.createObjectURL(b);"
-            + "var a=document.createElement('a');a.href=u;a.download='evaq-blob-test.txt';document.body.appendChild(a);"
-            + "a.click();a.remove();return true;})()")
+            "var a=document.createElement('a');a.href=u;a.download='evaq-blob-test.txt';document.body.appendChild(a);"
+            "a.click();a.remove();return true;})()")
         chk["download_blob"] = bool(_wait_file(dl, "evaq-blob-test", b"EVAQ blob download", 60))
-
-        # 3D view of the demo drawing
-        window.evaluate_js("localStorage.setItem('evaq.ctx', JSON.stringify(%s))" % json.dumps(dict(pid=pid, did=did)))
-        window.load_url(url + "/view3d")
-        chk["view3d_canvas"] = bool(_wait_js(
-            window, "(function(){var c=document.querySelector('main canvas, canvas');if(!c)return false;"
-                    "return c.width>0 && c.height>0;})()", 90))
         time.sleep(3)
         _screenshot(window, out / "window.png", res)
     except Exception as e:

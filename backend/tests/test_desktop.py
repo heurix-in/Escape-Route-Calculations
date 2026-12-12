@@ -1,5 +1,6 @@
 """Desktop launcher (evaq.desktop) helpers used by the Windows .exe."""
 import json
+import time
 import socket
 
 from evaq import APP_VERSION, desktop
@@ -223,3 +224,22 @@ def test_unexpected_error_is_shown_not_raised(monkeypatch):
     assert desktop.safe_main([]) == 4
     assert "ZeroDivisionError" in shown[0]
     assert desktop.safe_main(["--self-test", "x"]) == 4 and len(shown) == 1
+
+
+def test_page_answers_have_a_time_limit():
+    class Slow:
+        def evaluate_js(self, expr):
+            time.sleep(5)
+
+    class Fast:
+        def evaluate_js(self, expr):
+            return 42
+
+    t0 = time.time()
+    with pytest.raises(TimeoutError):
+        desktop._js(Slow(), "1", timeout=0.5)
+    assert time.time() - t0 < 3
+    assert desktop._js(Fast(), "1") == 42
+    diag = {}
+    assert desktop._wait_js(Slow(), "1", 1.0, step=0.1, diag=diag, key="k") is None
+    assert "TimeoutError" in diag["k"]
