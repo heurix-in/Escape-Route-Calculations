@@ -22,7 +22,7 @@ from shapely.geometry import LineString, Point, Polygon
 
 from .models import Drawing, DrawingModel, Settings
 
-DRAWING_READ_SOURCES = {"detected_arrow", "detected_road", "generated_access", "detected", "detected_walkable",
+DRAWING_READ_SOURCES = {"detected_arrow", "detected_road", "detected_road_scan", "generated_access", "detected", "detected_walkable",
                         "drawing", "detected_obstacle", "detected_restricted", "detected_area"}
 
 HIGH, MEDIUM = 0.75, 0.5

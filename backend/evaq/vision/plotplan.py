@@ -36,6 +36,11 @@ from shapely.prepared import prep
 
 from .segments import angle_diff, merge_collinear, node_segments, seg_angle, seg_len
 
+# scanned sheets (open items): looser tolerances for lines read from pixels
+SCAN_MERGE_OFF_PX = 3.0  # collinear merge: lines within 3 px of each other
+SCAN_MERGE_GAP_PX = 12.0  # collinear merge: bridge breaks up to 12 px (scan drop-outs, crossing lines)
+SCAN_PAIR_OFFSET_M = 1.0  # two road edges may differ in offset along their length by up to 1 m
+
 BUILDING_RE = re.compile(
     r"\b(CCR|CONTROL\s*(ROOM|BUILDING|BLDG)?|SUB-?\s?STATION|SS-?\d+|MCC|WORKSHOP|WAREHOUSE|OFFICE|BUILDING|BLDG|"
     r"LAB(ORATORY)?|CANTEEN|GUARD\s*HOUSE|SATELLITE|PIB|SHELTER|CLINIC|FIRE\s*STATION)\b", re.I)
@@ -219,8 +224,15 @@ def _text_excluded(t, polys) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def find_roads(segs: list[dict], mpu: float, excl: list, min_w_m=3.0, max_w_m=25.0) -> list[dict]:
-    """Road centre-lines from pairs of parallel same-style lines (double-line roads)."""
+def find_roads(segs: list[dict], mpu: float, excl: list, min_w_m=3.0, max_w_m=25.0,
+               merge_off_tol: float = 0.3, merge_gap_tol: float = 0.5, pair_offset_tol_m: float = 0.5,
+               between_any_style: bool = False) -> list[dict]:
+    """Road centre-lines from pairs of parallel same-style lines (double-line roads).
+
+    The merge and pairing tolerances default to the vector values; scanned sheets pass looser ones
+    (page units for the merge, metres for the pair offset). With ``between_any_style`` a parallel line of
+    any line style between the two edges (e.g. the pipes of a pipe rack, read as lighter lines from a
+    scan) stops the pair being taken as one road."""
     cand_by_style: dict = {}
     for s in segs:
         if s["green"] or s["op"] != "l" or s["style"][0] is None:
@@ -233,11 +245,16 @@ def find_roads(segs: list[dict], mpu: float, excl: list, min_w_m=3.0, max_w_m=25
             continue
         cand_by_style.setdefault(s["style"], []).append((s["a"], s["b"]))
     roads = []
+    all_lines = []
+    if between_any_style:
+        for lst in cand_by_style.values():
+            all_lines += merge_collinear(lst, ang_tol=1.0, off_tol=merge_off_tol, gap_tol=merge_gap_tol)
     for style, lst in cand_by_style.items():
         if "[] 0" not in style[2] and style[2] not in ("None",):
             continue  # dashed / chain lines are boundaries, grid or centre-lines – not road edges
-        lines = merge_collinear(lst, ang_tol=1.0, off_tol=0.3, gap_tol=0.5)
+        lines = merge_collinear(lst, ang_tol=1.0, off_tol=merge_off_tol, gap_tol=merge_gap_tol)
         lines = [l for l in lines if seg_len(l) * mpu >= 15]
+        check_lines = all_lines if between_any_style else lines
         pairs = []
         for i in range(len(lines)):
             a, b = lines[i]
@@ -250,7 +267,7 @@ def find_roads(segs: list[dict], mpu: float, excl: list, min_w_m=3.0, max_w_m=25
                 c, d = lines[j]
                 oc = (c[0] - a[0]) * nx + (c[1] - a[1]) * ny
                 od = (d[0] - a[0]) * nx + (d[1] - a[1]) * ny
-                if abs(oc - od) * mpu > 0.5:
+                if abs(oc - od) * mpu > pair_offset_tol_m:
                     continue
                 sep = (oc + od) / 2
                 if not (min_w_m <= abs(sep) * mpu <= max_w_m):
@@ -285,15 +302,21 @@ def find_roads(segs: list[dict], mpu: float, excl: list, min_w_m=3.0, max_w_m=25
                 continue
             # another parallel line strictly between the two edges means this is not one road
             between = False
-            for k, other in enumerate(lines):
-                if k in (i, j) or angle_diff(seg_angle(other), seg_angle(lines[i])) > 1.5:
+            inner_cover = 0.0  # length of broken inner lines (scans), added up
+            for k, other in enumerate(check_lines):
+                if (not between_any_style and k in (i, j)) or angle_diff(seg_angle(other), seg_angle(lines[i])) > 1.5:
                     continue
                 oo = [((q[0] - a[0]) * nx + (q[1] - a[1]) * ny) for q in other]
                 if all(0.15 * abs(sep) < abs(o) < 0.85 * abs(sep) and o * sep > 0 for o in oo):
                     to = sorted(((q[0] - a[0]) * ux + (q[1] - a[1]) * uy) for q in other)
-                    if min(to[1], s1) - max(to[0], s0) > 0.3 * (s1 - s0):
+                    ov_k = min(to[1], s1) - max(to[0], s0)
+                    if ov_k > 0.3 * (s1 - s0):
                         between = True
                         break
+                    if between_any_style and ov_k > 0:
+                        inner_cover += ov_k
+            if between_any_style and inner_cover > 0.3 * (s1 - s0):
+                between = True
             if between:
                 continue
             used.setdefault(i, []).append((s0, s1))
@@ -379,8 +402,8 @@ def classify_shapes(shapes: list[dict], segs: list[dict], texts: list[dict], mpu
         # hatching: several loose (not part of an outline) diagonal parallel lines inside the outline
         inner = [g for g in segs if g["di"] != s["di"] and not g["green"] and g["op"] == "l" and g["di"] not in shape_dis
                  and poly.buffer(0.5).contains(Point(g["a"])) and poly.buffer(0.5).contains(Point(g["b"]))]
-        hatch = 0
-        if len(inner) >= 5:
+        hatch = 5 if s.get("hatched") else 0  # scans: hatching found on the image
+        if not hatch and len(inner) >= 5:
             angs = [round(seg_angle((g["a"], g["b"])) / 5) for g in inner
                     if 20 <= seg_angle((g["a"], g["b"])) % 90 <= 70]
             hatch = max([angs.count(v) for v in set(angs)] + [0])
@@ -995,7 +1018,12 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
     from . import green_routes
 
     W, H = page.rect.width, page.rect.height
-    vec = read_vector(page) if not is_raster else dict(segs=[], shapes=[])
+    if is_raster:
+        from .raster_lines import read_raster
+
+        vec = read_raster(page, dpi=dpi)
+    else:
+        vec = read_vector(page)
     if is_raster:
         texts = group_words(texts)
         excl = raster_sheet_exclusions(page, texts)
@@ -1026,25 +1054,43 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
         summary["notes"].append(f"{len(g_edges)} escape-route segments read from green linework, "
                                 f"{sum(1 for e in g_edges if e.get('directed'))} with arrow direction")
     else:
-        roads = find_roads(vec["segs"], mpu, excl) if not is_raster else []
+        if is_raster:
+            # scans: lines are a pixel or two off and slightly wavy – looser merge and pairing tolerances
+            px = 72.0 / dpi
+            roads = find_roads(vec["segs"], mpu, excl, merge_off_tol=SCAN_MERGE_OFF_PX * px,
+                               merge_gap_tol=SCAN_MERGE_GAP_PX * px, pair_offset_tol_m=SCAN_PAIR_OFFSET_M,
+                               between_any_style=True)
+        else:
+            roads = find_roads(vec["segs"], mpu, excl)
         net = road_network(roads, mpu)
+        src = "detected_road_scan" if is_raster else "detected_road"
         for i, (x, y) in enumerate(net["nodes"]):
-            nodes.append(dict(id=f"r{i}", x=x, y=y, confidence=0.7))
+            nodes.append(dict(id=f"r{i}", x=x, y=y, confidence=0.6 if is_raster else 0.7))
         for i, (u, v, gap) in enumerate(net["edges"]):
             joined = gap > 0
-            edges.append(dict(id=f"re{i}", a=f"r{u}", b=f"r{v}", kind="road", directed=False, source="detected_road",
-                              confidence=0.55 if joined else 0.75, width_m=net["widths"][i],
+            conf = (0.45 if joined else 0.6) if is_raster else (0.55 if joined else 0.75)
+            edges.append(dict(id=f"re{i}", a=f"r{u}", b=f"r{v}", kind="road", directed=False, source=src,
+                              confidence=conf, width_m=net["widths"][i],
                               needs_review=joined,
-                              label=f"road centre-line (joined across {gap * mpu:.1f} m)" if joined else "road centre-line"))
+                              label=(f"road centre-line (joined across {gap * mpu:.1f} m)" if joined else "road centre-line")
+                              + (" – read from scan" if is_raster else "")))
         if is_raster:
-            summary["notes"].append("Scanned sheet without green escape routes: roads were not read "
-                                    "(not supported yet) – draw the main routes or mark them in green and read again.")
+            summary["notes"].append(
+                f"Scanned sheet without green escape routes: {len(roads)} road pieces read from parallel line pairs "
+                f"on the image (sheet skew {vec.get('skew_deg', 0):+.2f}°), {len(edges)} centre-line segments – "
+                "check every road against the drawing; only horizontal and vertical roads are read from scans")
+            summary["skew_deg"] = vec.get("skew_deg")
+            # white road surfaces enclosed by the road edge lines are not outlines of anything
+            if edges:
+                pos_r = {n["id"]: (n["x"], n["y"]) for n in nodes}
+                rl = [LineString([pos_r[e["a"]], pos_r[e["b"]]]) for e in edges]
+                vec["shapes"] = [sh for sh in vec["shapes"]
+                                 if sum(sh["poly"].intersection(l).length for l in rl) * mpu < 10.0]
         else:
             summary["notes"].append(f"No green escape routes; {len(roads)} road pieces found from parallel line pairs, "
                                     f"{len(edges)} centre-line segments")
     # 2. obstacles, restricted zones, areas
-    classes = classify_shapes(vec["shapes"], vec["segs"], texts, mpu, excl, W * H) if not is_raster else \
-        dict(obstacles=[], restricted=[], areas=[], doors=[])
+    classes = classify_shapes(vec["shapes"], vec["segs"] if not is_raster else [], texts, mpu, excl, W * H)
     zi = 0
     crossed = 0
     gpos2 = {n["id"]: (n["x"], n["y"]) for n in nodes}

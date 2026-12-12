@@ -526,7 +526,7 @@ class AutoReq(BaseModel):
     connect: bool = Field(True, description="Join start / muster points to the network with access legs")
 
 
-DRAWING_SOURCES = {"detected_arrow", "detected_road", "generated_access"}
+DRAWING_SOURCES = {"detected_arrow", "detected_road", "detected_road_scan", "generated_access"}
 
 
 def _texts_for(pid, did, d, page):
