@@ -149,3 +149,5 @@ Interactive API docs: `http://127.0.0.1:8000/docs`.
 * Two crowd models run on the same network: the mesoscopic hydraulic model and an agent-based network model (individual
   speeds, categories, lanes, spatial queues, counter-flow, rerouting, Monte Carlo); see `docs/phase5/agent-simulation.md`.
   The agent model moves people along drawn walkways only, not freely across open areas.
+* A 3D plant view plays back an agent-based run with a hazard scenario's zones as they spread, and exports MP4 or WebM
+  (on the server with ffmpeg, or recorded in the browser); see `docs/phase5/3d-view.md`. Display heights are illustrative.

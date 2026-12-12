@@ -294,8 +294,8 @@ def test_frames_follow_the_drawn_geometry():
     fr = [f for f in r["frames"] if f["agents"]]
     assert fr, "frames recorded"
     for f in fr:
-        for _id, x, y, level, waiting, _frac in f["agents"]:
-            assert -0.01 <= x <= 60.01 and abs(y) < 0.01 and level == "L0"
+        for _id, x, y, level, waiting, _frac, z in f["agents"]:
+            assert -0.01 <= x <= 60.01 and abs(y) < 0.01 and level == "L0" and z == 0.0
     assert r["frames"][-1]["evacuated"] == 3
 
 

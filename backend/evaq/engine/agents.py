@@ -103,6 +103,29 @@ def _point_on(geom, frac: float):
     return tuple(geom[-1])
 
 
+def _node_elevations(net, model: DrawingModel) -> dict:
+    """Elevation (m) of every network node: drawn nodes take their level's elevation; points the program
+    adds along a stair, ramp or ladder take the rise of the pieces that lead to them (3D playback)."""
+    elev = {l.id: l.elevation_m for l in model.levels}
+    G = net.G
+    z = {n.id: elev.get(n.level, 0.0) for n in model.nodes if n.id in G}
+    todo = list(z)
+    while todo:
+        u = todo.pop()
+        for _u, v, d in G.out_edges(u, data=True):
+            if v not in z:
+                z[v] = z[u] + (d.get("rise_m") or 0.0)
+                todo.append(v)
+        for w, _u, d in G.in_edges(u, data=True):
+            if w not in z:
+                z[w] = z[u] - (d.get("rise_m") or 0.0)
+                todo.append(w)
+    for n in G.nodes:
+        if n not in z:
+            z[n] = elev.get(net.level_of.get(n), 0.0)
+    return z
+
+
 class _World:
     """Arcs of the network with the agent-model data: capacity, storage, lanes, geometry."""
 
@@ -114,6 +137,7 @@ class _World:
         self.cost: dict[tuple, object] = {}
         self.reverse_data: dict[tuple, dict] = {}
         self._pt: dict = {}
+        self.z = _node_elevations(net, model)
 
     def pass_through(self, prev_key, key) -> bool:
         """True when `prev_key` and `key` are one walkway drawn as two segments: the node between them is a
@@ -165,6 +189,8 @@ class _World:
             a["level"] = self.net.level_of.get(key[0], "L0")
             a["level_to"] = self.net.level_of.get(key[1], a["level"])
             a["against_arrow"] = not self.G.has_edge(*key)
+            a["z0"] = self.z.get(key[0], 0.0)
+            a["z1"] = self.z.get(key[1], a["z0"])
             self.arcs[key] = a
         return a
 
@@ -680,7 +706,8 @@ def simulate_agents(model: DrawingModel, calibration, settings: Settings, overri
                 continue
             lvl = arc["level"] if frac < 0.5 else arc["level_to"]
             out.append([a["id"], round(pt[0], 2), round(pt[1], 2), lvl,
-                        1 if a.get("_waiting") else 0, round(frac, 3) if arc["level"] != arc["level_to"] else None])
+                        1 if a.get("_waiting") else 0, round(frac, 3) if arc["level"] != arc["level_to"] else None,
+                        round(arc["z0"] + (arc["z1"] - arc["z0"]) * min(1.0, max(0.0, frac)), 2)])
         frames.append(dict(t=round(t, 2), agents=out, evacuated=sum(1 for a in agents
                                                                    if a["state"] == "done" and a["role"] == "evacuee")))
 

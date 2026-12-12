@@ -91,6 +91,13 @@ export const api = {
   runs: (pid: string, drawing_id?: string, kind?: string) =>
     req<RunListItem[]>("GET", `${P(pid)}/runs?${drawing_id ? `drawing_id=${drawing_id}&` : ""}${kind ? `kind=${kind}` : ""}`),
   run: (pid: string, rid: string) => req<any>("GET", `${P(pid)}/runs/${rid}`),
+  // Phase 5: 3D plant scene (metres) and headless video of an agent run
+  drawingScene3d: (pid: string, did: string, scenario_id?: string) =>
+    req<any>("GET", `${D(pid, did)}/scene3d${scenario_id ? `?scenario_id=${encodeURIComponent(scenario_id)}` : ""}`),
+  runScene3d: (pid: string, rid: string, scenario_id?: string) =>
+    req<any>("GET", `${P(pid)}/runs/${rid}/scene3d${scenario_id ? `?scenario_id=${encodeURIComponent(scenario_id)}` : ""}`),
+  runVideo: (pid: string, rid: string, q: { format: "mp4" | "webm"; speed?: number; scenario_id?: string }) =>
+    req<Blob>("GET", `${P(pid)}/runs/${rid}/video?${new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined && v !== "").map(([k, v]) => [k, String(v)]))}`),
 
   scenarios: (pid: string, did: string) => req<HazardScenario[]>("GET", `${D(pid, did)}/scenarios`),
   createScenario: (pid: string, did: string, body: Partial<HazardScenario>) => req<HazardScenario>("POST", `${D(pid, did)}/scenarios`, body),

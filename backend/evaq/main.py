@@ -1400,6 +1400,75 @@ def get_run(pid: str, rid: str):
 
 
 # ---------------------------------------------------------------------------
+# Phase 5: 3D plant view and video export
+# ---------------------------------------------------------------------------
+def _scene_for(pid: str, did: str, m: DrawingModel, cal: Calibration, scenario_id: Optional[str]) -> dict:
+    from .engine import video
+    from .engine.scene3d import build_scene
+
+    mpu = calib.require_confirmed(cal)
+    sc = _scenario(pid, did, scenario_id) if scenario_id else None
+    scene = build_scene(m, mpu, sc)
+    scene["video_export_available"] = video.ffmpeg_path() is not None
+    return scene
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scene3d")
+def drawing_scene3d(pid: str, did: str, scenario_id: Optional[str] = None):
+    """3D scene of the current drawing model (metres), optionally with a hazard scenario's zones."""
+    d = _404(store.get_drawing, pid, did)
+    return _scene_for(pid, did, store.get_model(pid, did), d.calibration, scenario_id)
+
+
+def _agent_run(pid: str, rid: str) -> dict:
+    rec = _404(store.get_run, pid, rid)
+    if rec.get("kind") != "agent_simulation":
+        raise HTTPException(400, "3D playback needs an agent-based simulation run")
+    if not rec.get("model_snapshot") or not rec.get("calibration"):
+        raise HTTPException(400, "This run has no model snapshot to draw")
+    return rec
+
+
+@app.get("/api/projects/{pid}/runs/{rid}/scene3d")
+def run_scene3d(pid: str, rid: str, scenario_id: Optional[str] = None):
+    """3D scene of the model exactly as it was when the agent run was made (the run's own snapshot)."""
+    rec = _agent_run(pid, rid)
+    m = DrawingModel.model_validate(rec["model_snapshot"])
+    cal = Calibration.model_validate(rec["calibration"])
+    scene = _scene_for(pid, rec["drawing"]["id"], m, cal, scenario_id)
+    scene["run_id"] = rid
+    return scene
+
+
+@app.get("/api/projects/{pid}/runs/{rid}/video")
+def run_video(pid: str, rid: str, format: str = "mp4", speed: Optional[float] = None,
+              scenario_id: Optional[str] = None, fps: int = 20, width: int = 1280, height: int = 720):
+    """Headless video (MP4 or WebM) of an agent run's playback, drawn on the server with ffmpeg."""
+    from .engine import video
+
+    rec = _agent_run(pid, rid)
+    if format not in ("mp4", "webm"):
+        raise HTTPException(400, "format must be mp4 or webm")
+    fps = max(5, min(30, fps))
+    width, height = max(320, min(1920, width)), max(240, min(1080, height))
+    m = DrawingModel.model_validate(rec["model_snapshot"])
+    cal = Calibration.model_validate(rec["calibration"])
+    scene = _scene_for(pid, rec["drawing"]["id"], m, cal, scenario_id)
+    title = f"Rev {rec['drawing'].get('revision_label', '')} · {rec.get('label', '')}"
+    try:
+        data = video.render_video(scene, rec, format, speed, fps, width, height, title=title)
+    except video.VideoUnavailable as exc:
+        raise HTTPException(501, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    store.audit(pid, "agent_simulation.video", f"{format.upper()} export of run {rid}"
+                + (f" with scenario {scenario_id}" if scenario_id else ""), drawing_id=rec["drawing"]["id"], run_id=rid)
+    fn = f"evaq-run-{rid}.{format}"
+    return Response(data, media_type="video/mp4" if format == "mp4" else "video/webm",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+# ---------------------------------------------------------------------------
 # Revisions
 # ---------------------------------------------------------------------------
 
