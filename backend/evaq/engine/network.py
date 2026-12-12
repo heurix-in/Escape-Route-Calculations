@@ -193,6 +193,11 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                     "(confirm the segment as allowed to cross the zone if it is a real walkway, e.g. a bridge)"
                 )
                 continue
+        if e.kind == "ladder" and settings.vertical.ladder_use == "not_allowed":
+            excluded[e.id] = "ladder use not allowed (project setting)"
+            continue
+        if e.kind in VERTICAL_KINDS:
+            _check_rise(e, la, lb, elev, settings, warnings)
         if e.status == "proposed":
             proposed_edges.add(e.id)
         eligible.append(e)
@@ -321,6 +326,17 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         used.add(e.id)
         la, lb = nodes[e.a].level, nodes[e.b].level
         rise_total = e.rise_m if e.rise_m is not None else elev.get(lb, 0.0) - elev.get(la, 0.0)
+        seg_delay = e.delay_s
+        allow_fwd = allow_bwd = True
+        if e.kind == "ladder":
+            seg_delay += settings.vertical.ladder_transfer_s
+            if settings.vertical.ladder_direction == "down_only":
+                if rise_total > 0:
+                    allow_fwd = False  # a→b climbs
+                elif rise_total < 0:
+                    allow_bwd = False
+                else:
+                    warnings.append(f"Ladder {e.id} has no rise – the down-only ladder rule cannot be applied to it")
         # attachment positions are clamped into the segment: a projection a hair beyond an end (float
         # round-off) would otherwise give a slightly negative piece length and break the shortest-path search
         stops = [(0.0, e.a)] + sorted((min(max(s_, 0.0), total_units), v_) for s_, v_ in splits.get(e.id, [])) + [(total_units, e.b)]
@@ -345,12 +361,16 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                 provisional=e.status != "confirmed",
                 label=e.label,
             )
-            fwd = dict(base, rise_m=rise_total * frac, geom=geom, delay_s=e.delay_s * frac)
+            fwd = dict(base, rise_m=rise_total * frac, geom=geom, delay_s=seg_delay * frac)
             hd, hr = head_delay(v)
             fwd.update(head_delay_s=hd, head_delay_reason=hr, head=v)
-            _add_arc(G, u, v, fwd)
-            if not (e.directed and settings.respect_direction):
-                bwd = dict(base, rise_m=-rise_total * frac, geom=list(reversed(geom)), delay_s=e.delay_s * frac)
+            if allow_fwd:
+                _add_arc(G, u, v, fwd)
+            else:
+                G.add_node(u, **({} if u in G else {"kind": "virtual"}))
+                G.add_node(v, **({} if v in G else {"kind": "virtual"}))
+            if allow_bwd and not (e.directed and settings.respect_direction):
+                bwd = dict(base, rise_m=-rise_total * frac, geom=list(reversed(geom)), delay_s=seg_delay * frac)
                 hd, hr = head_delay(u)
                 bwd.update(head_delay_s=hd, head_delay_reason=hr, head=u)
                 _add_arc(G, v, u, bwd)
@@ -421,6 +441,19 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             warnings.append(f"{att.kind.title()} {pid}: {att.problem}")
 
     return Network(G, mpu, pos, level_of, attachments, warnings, excluded, used, proposed_edges, diagnostics)
+
+
+def _check_rise(e, la: str, lb: str, elev: dict, settings, warnings: list[str]) -> None:
+    """Warn when a stair/ladder/ramp has no rise, or a rise that does not match its levels."""
+    lvl_rise = elev.get(lb, 0.0) - elev.get(la, 0.0)
+    tol = settings.vertical.rise_tolerance_m
+    if e.rise_m is not None and la != lb and abs(e.rise_m - lvl_rise) > tol:
+        warnings.append(f"{e.kind.title()} {e.id}: entered rise {e.rise_m:g} m differs from the level elevations "
+                        f"({la}→{lb}: {lvl_rise:g} m) – check the levels or the rise")
+    rise = e.rise_m if e.rise_m is not None else lvl_rise
+    if e.kind in ("stair", "ladder") and abs(rise) < 1e-6:
+        warnings.append(f"{e.kind.title()} {e.id} has no rise (same level and no rise entered) – vertical time is "
+                        "not counted; enter the rise or the levels")
 
 
 def _gap_diagnostics(model, nodes, eligible, edge_lines, mpu, settings, snap_units) -> dict:

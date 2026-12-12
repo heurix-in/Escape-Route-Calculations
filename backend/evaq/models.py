@@ -147,6 +147,36 @@ class Location(BaseModel):
     source: str = "manual"
     confidence: float = 1.0
     reason: str = Field("", description="Why the point was suggested (drawing label, symbol, door marker...)")
+    area_id: Optional[str] = Field(None, description="Area this location belongs to (default: the area that contains it)")
+    criteria_id: Optional[str] = Field(None, description="Acceptance criteria set for this location (overrides its area's)")
+
+
+AreaCategory = Literal["process", "utility", "tank_farm", "building", "platform", "pipe_rack", "jetty", "other"]
+
+
+class Area(BaseModel):
+    """An occupied area (process unit, building, platform...).
+
+    Phase 3: the engine samples several credible start points inside the
+    outline (route network inside the area, the outline's corners and a grid of
+    interior points within the snap tolerance of the network, never inside an
+    obstacle) and reports the worst one (farthest credible occupied point).
+    """
+
+    id: str
+    name: str
+    points: list[list[float]] = Field(default_factory=list, description="Outline (page units)")
+    level: str = "L0"
+    category: AreaCategory = "process"
+    occupied: bool = True
+    personnel: int = Field(0, description="Persons normally in the area who are not entered as separate locations")
+    person_category: str = "normal"
+    criteria_id: Optional[str] = None
+    assigned_destination: Optional[str] = None
+    sample_corners: bool = True
+    sample_grid: bool = True
+    notes: str = ""
+    status: VerificationStatus = "confirmed"
 
 
 DestinationCategory = Literal[
@@ -189,6 +219,7 @@ class DrawingModel(BaseModel):
     zones: list[Zone] = Field(default_factory=list)
     locations: list[Location] = Field(default_factory=list)
     destinations: list[Destination] = Field(default_factory=list)
+    areas: list[Area] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +293,53 @@ class Criteria(BaseModel):
     max_travel_time_s: Optional[float] = None
     max_distance_m: Optional[float] = None
     basis: str = "User-defined project criterion"
+
+
+class CriteriaSet(BaseModel):
+    """Acceptance criteria for an area or location.
+
+    Every value is a user input for the project's basis of design. EVAQ ships
+    no regulatory values; a blank value means the check is not made.
+    """
+
+    id: str
+    name: str
+    basis: str = "User input – not a regulatory value. Confirm against the project basis of design."
+    max_travel_time_s: Optional[float] = None
+    max_distance_m: Optional[float] = None
+    max_dead_end_m: Optional[float] = None
+    max_common_path_m: Optional[float] = None
+    min_independent_routes: Optional[int] = Field(None, description="Routes that share no junction or segment")
+    min_route_width_m: Optional[float] = None
+    min_door_width_m: Optional[float] = None
+    allow_ladder: bool = Field(True, description="False: a primary route that uses a ladder fails")
+    allow_upward_travel: bool = Field(True, description="False: a primary route that climbs fails")
+
+
+class VerticalSettings(BaseModel):
+    """Rules for stairs, ladders and multi-level routes (engineering inputs, not regulation)."""
+
+    ladder_use: Literal["allowed", "last_resort", "not_allowed"] = "allowed"
+    ladder_penalty_factor: float = Field(3.0, description="last_resort: ladder time is multiplied by this when "
+                                                          "choosing a route (reported times are not changed)")
+    ladder_direction: Literal["both", "down_only"] = "both"
+    ladder_transfer_s: float = Field(0.0, description="Fixed time to get on and off a ladder, added per ladder")
+    rise_tolerance_m: float = Field(0.3, description="Allowed difference between a stair/ladder rise and the level "
+                                                     "elevations before a warning is given")
+
+
+class EscapeAnalysisSettings(BaseModel):
+    """Phase 3 escape route analysis options."""
+
+    enabled: bool = True
+    area_sample_step_m: float = Field(5.0, description="Spacing of sampled start points along routes inside an area")
+    area_grid_step_m: float = Field(10.0, description="Spacing of the grid of interior points of an area")
+    independence_merge_m: float = Field(
+        5.0, description="Routes that only meet within this distance of a destination still count as independent")
+    criteria_sets: list[CriteriaSet] = Field(default_factory=list)
+    area_category_criteria: dict[str, str] = Field(default_factory=dict,
+                                                   description="Area category -> criteria set id")
+    default_criteria_id: Optional[str] = None
 
 
 class HeatBand(BaseModel):
@@ -339,6 +417,8 @@ class Settings(BaseModel):
     heat_step_m: float = 2.0
     diff_colors: DiffColors = Field(default_factory=DiffColors)
     congestion: CongestionSettings = Field(default_factory=CongestionSettings)
+    vertical: VerticalSettings = Field(default_factory=VerticalSettings)
+    escape: EscapeAnalysisSettings = Field(default_factory=EscapeAnalysisSettings)
 
 
 # ---------------------------------------------------------------------------

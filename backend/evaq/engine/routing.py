@@ -33,9 +33,12 @@ def model_hash(model: DrawingModel) -> str:
     return hashlib.sha256(json.dumps(model.model_dump(), sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict] = None) -> Callable:
+def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict] = None,
+               category: Optional[str] = None) -> Callable:
     cache: dict = {}
     use_time = settings.objective == "time"
+    no_ladder = category in MOBILITY_LIMITED  # mobility-limited persons never use ladders, whatever speed profile applies
+    ladder_factor = settings.vertical.ladder_penalty_factor if settings.vertical.ladder_use == "last_resort" else 1.0
 
     def w(u, v, d):
         key = (u, v)
@@ -43,10 +46,14 @@ def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict
             c = cache[key]
         else:
             c = arc_cost(d, profile, settings)
+            if c is not None and no_ladder and d.get("kind") == "ladder":
+                c = None
             cache[key] = c
         if c is None:
             return None
         val = c.time_s if use_time else c.distance_m + 1e-6 * c.time_s
+        if d.get("kind") == "ladder" and ladder_factor != 1.0:
+            val *= ladder_factor  # route choice only; reported times use the real arc cost
         if penalty and d.get("edge_id") in penalty:
             val *= penalty[d["edge_id"]]
         return val
@@ -241,7 +248,7 @@ def route_location(
         res["warnings"].append("No available, connected safe destination")
         return res
 
-    base_w = _weight_fn(net, profile, settings)
+    base_w = _weight_fn(net, profile, settings, category=loc.category)
     try:
         lengths, paths = nx.single_source_dijkstra(net.G, src, weight=base_w)
     except nx.NodeNotFound:
@@ -336,7 +343,7 @@ def route_location(
         for _ in range(max(0, settings.alternatives_k - 1)):
             for eid in found[-1]["edge_ids"]:
                 penalty[eid] = penalty.get(eid, 1.0) * ALT_PENALTY
-            pw = _sink_weight(_weight_fn(net, profile, settings, penalty))
+            pw = _sink_weight(_weight_fn(net, profile, settings, penalty, category=loc.category))
             try:
                 p = nx.dijkstra_path(H, src, SINK, weight=pw)
             except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -515,9 +522,35 @@ def calculate(
     ov = overrides or Overrides()
     net = build_network(model, mpu, settings, ov)
     locs = [l for l in model.locations if (not location_ids or l.id in location_ids) and l.status == "confirmed"]
-    results = [route_location(net, l, model, settings, ov) for l in locs]
+    results = [route_location(net, l, model, settings, ov, keep_path=True) for l in locs]
     nodes_by_id = {n.id: n for n in model.nodes}
     assumptions = build_assumptions(settings, calibration, net)
+    dests = destination_loads(results, model)
+    escape = None
+    if settings.escape.enabled:
+        from . import escape_analysis
+
+        escape = escape_analysis.run(model, mpu, settings, ov, net, results, dests)
+        dests = escape.pop("destinations")
+        assumptions += escape_assumptions(settings, escape)
+    for r in results:
+        r.pop("node_path", None)
+    summary = summarize(results, model)
+    if escape is not None:
+        summary.update(
+            verdict_pass=escape["verdicts"]["pass"],
+            verdict_fail=escape["verdicts"]["fail"],
+            verdict_review=escape["verdicts"]["review"],
+            verdict_not_assessed=escape["verdicts"]["not_assessed"],
+            areas=len(escape["areas"]),
+            area_fail=escape["area_verdicts"]["fail"],
+            dead_ends=len(escape["dead_ends"]),
+            occupied_dead_ends=sum(1 for b in escape["dead_ends"] if b["occupied_by"]),
+            single_points_of_failure=len(escape["single_points_of_failure"]),
+        )
+    cap_warn = [f"Destination '{d['name']}' is assigned {d['assigned']} persons > capacity {d['capacity']}"
+                + (f" (includes {d['assigned_from_areas']} from area head counts)" if d.get("assigned_from_areas") else "")
+                for d in dests if d["over_capacity"]]
     return dict(
         engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -537,12 +570,35 @@ def calculate(
             proposed_segments_used=sorted(net.proposed_edges & net.used_edges),
             diagnostics=net.diagnostics,
         ),
-        warnings=net.warnings + _capacity_warnings(results, model),
+        warnings=net.warnings + cap_warn,
         assumptions=assumptions,
-        summary=summarize(results, model),
-        destinations=destination_loads(results, model),
+        summary=summary,
+        destinations=dests,
+        escape_analysis=escape,
         results=results,
     )
+
+
+def escape_assumptions(settings: Settings, escape: dict) -> list[str]:
+    es = settings.escape
+    a = [
+        "Escape route analysis (screening definitions, not a compliance check): " + escape["definitions"]["dead_end"],
+        "Common path of travel: " + escape["definitions"]["common_path"]
+        + f" Merge distance at destinations: {es.independence_merge_m:g} m.",
+        "Single point of failure: " + escape["definitions"]["single_point_of_failure"],
+    ]
+    if escape["areas"]:
+        a.append("Area worst case: " + escape["definitions"]["farthest_point"]
+                 + f" Spacing: {es.area_sample_step_m:g} m along routes, {es.area_grid_step_m:g} m grid.")
+    if es.criteria_sets:
+        a.append("Acceptance criteria sets are user inputs: " + "; ".join(
+            f"'{c.name}'" for c in es.criteria_sets) + ". EVAQ contains no regulatory values.")
+    v = settings.vertical
+    a.append(f"Ladders: {v.ladder_use.replace('_', ' ')}"
+             + (f" (route choice weight x{v.ladder_penalty_factor:g})" if v.ladder_use == "last_resort" else "")
+             + f", direction {'down only' if v.ladder_direction == 'down_only' else 'both ways'}, "
+             f"{v.ladder_transfer_s:g} s transfer time per ladder; never used by mobility-impaired or assisted persons.")
+    return a
 
 
 def destination_loads(results: list[dict], model: DrawingModel) -> list[dict]:
@@ -618,7 +674,7 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
     ov = overrides or Overrides()
     net = build_network(model, mpu, settings, ov)
     profile = resolve_profile(category, settings)
-    w = _weight_fn(net, profile, settings)
+    w = _weight_fn(net, profile, settings, category=category)
     sources = [
         f"destination:{d.id}"
         for d in model.destinations

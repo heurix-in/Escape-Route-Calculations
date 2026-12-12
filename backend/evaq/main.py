@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import ENGINE_NAME, ENGINE_VERSION, calibration as calib
-from .demo import MPU as DEMO_MPU, demo_model, draw_plant
+from .demo import MPU as DEMO_MPU, demo_escape_settings, demo_model, draw_plant
 from .engine.congestion import simulate
 from .engine.network import Overrides
 from .engine.routing import calculate, heatmap, model_hash, route_from_point
@@ -170,6 +170,7 @@ def create_demo():
         location="Onshore", project_number="EVQ-DEMO-001", engineer="Process Safety",
         description="Demonstration project with escape-route drawings Rev A and Rev B."), created_at=now(), updated_at=now())
     p.settings.criteria.max_travel_time_s = 150
+    demo_escape_settings(p.settings)
     p.settings.delays.door_opening_s = 2.0
     store.save_project(p)
     store.audit(p.id, "project.create", "Demo project")
