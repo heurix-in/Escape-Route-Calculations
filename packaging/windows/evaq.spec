@@ -79,7 +79,8 @@ a = Analysis(  # noqa: F821
 # (opencv_videoio_ffmpeg*.dll, LGPL, ~25 MB). Server-side video uses a user-installed ffmpeg.exe instead.
 a.binaries = [b for b in a.binaries if "opencv_videoio_ffmpeg" not in b[0].lower()]
 # pywebview carries files for other systems (Android, 32-bit and ARM Windows): leave them out.
-_other = ("pywebview-android.jar", "win-arm64", "win-x86", "webbrowserinterop.x86.dll")
+# pywebview looks for all three WebView2Loader folders (win-arm64/x64/x86) at start-up, so they stay.
+_other = ("pywebview-android.jar", "webbrowserinterop.x86.dll")
 a.datas = [d for d in a.datas if not any(o in d[0].lower().replace("\\", "/") for o in _other)]
 a.binaries = [b for b in a.binaries if not any(o in b[0].lower().replace("\\", "/") for o in _other)]
 

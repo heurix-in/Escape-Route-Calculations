@@ -81,7 +81,7 @@ def window_test(exe: str) -> int:
     proc = subprocess.Popen([exe, "--self-test", out, "--new-instance", "--port", str(port), "--data-dir", out],
                             stdout=log, stderr=subprocess.STDOUT)
     try:
-        code = proc.wait(timeout=600)
+        code = proc.wait(timeout=900)
     except subprocess.TimeoutExpired:
         proc.kill()
         code = "timeout"

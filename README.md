@@ -57,8 +57,8 @@ remembers its size. EVAQ listens on this computer only (`127.0.0.1`, normally po
 * The window uses the **Microsoft Edge WebView2 Runtime**, which Windows 10 and 11 normally already have. The installer
   installs it from Microsoft when it is missing (needs internet). If it is still missing, EVAQ says so and opens in the
   browser instead, as before.
-* Projects are kept in `%LOCALAPPDATA%\EVAQ\data` (log: `%LOCALAPPDATA%\EVAQ\evaq.log`; window settings in
-  `%LOCALAPPDATA%\EVAQ\ui`); uninstalling keeps them.
+* Projects are kept in `%LOCALAPPDATA%\EVAQ\data` (log: `%LOCALAPPDATA%\EVAQ\evaq.log`; window size in
+  `%LOCALAPPDATA%\EVAQ\window.json`); uninstalling keeps them.
 * Options: `EVAQ.exe --browser` (old behaviour: open in the default browser; or set `EVAQ_BROWSER=1`), `--port 8123`,
   `--data-dir D:\EVAQ-data`, `--no-browser` (server only, nothing opens; stop it from Task Manager), `--new-instance`,
   `--version`. The usual `EVAQ_*` environment variables (e.g. `EVAQ_AUTH=1`) still apply.

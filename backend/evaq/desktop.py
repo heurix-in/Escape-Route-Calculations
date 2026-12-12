@@ -560,7 +560,7 @@ def _self_test(window, url: str, out: Path, server: Optional[ServerThread]):
         for kind, magic in (("pdf", b"%PDF"), ("docx", b"PK"), ("xlsx", b"PK")):
             href = f"/api/projects/{pid}/reports/{kind}?run_id={run_id}"
             window.evaluate_js(click % (json.dumps(href), "null"))
-            f = _wait_file(dl, f".{kind}", magic, 180)
+            f = _wait_file(dl, f".{kind}", magic, 120)
             chk[f"download_{kind}"] = bool(f)
             if f:
                 res["info"][f"download_{kind}"] = f"{f.name} ({f.stat().st_size} bytes)"
@@ -713,14 +713,18 @@ def main(argv=None) -> int:
                 run_window(url, ui_dir, self_test_dir, server)
             except Exception as e:
                 if self_test_dir:
-                    raise
+                    LOG.exception("the EVAQ window failed to open")
+                    (self_test_dir / "result.json").write_text(json.dumps(dict(
+                        url=url, passed=False, checks={}, error=f"window failed to open: {e!r}"), indent=2),
+                        encoding="utf-8")
+                    raise _SelfTestDone() from e
                 LOG.exception("the EVAQ window failed; using the web browser instead")
                 fallback_reason = f"the EVAQ window could not open ({e.__class__.__name__})"
                 _write_marker(marker, url, "browser", APP_VERSION)
                 mode = "browser"
         if mode == "browser":
             _browser_mode(url, fallback_reason, server)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _SelfTestDone):
         pass
     finally:
         stopped = server.stop()
@@ -736,6 +740,28 @@ def main(argv=None) -> int:
         (self_test_dir / "result.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         code = 0 if res.get("passed") and res["server_stopped"] else 1
     return code
+
+
+class _SelfTestDone(Exception):
+    """Ends a --self-test run early; result.json already says why."""
+
+
+def safe_main(argv=None) -> int:
+    """Entry point for the windowed .exe: an unexpected error is logged and shown in EVAQ's own words.
+
+    PyInstaller's windowed build would otherwise show its own "Unhandled exception" box, which also
+    blocks the automatic self-test until someone clicks it.
+    """
+    try:
+        return main(argv)
+    except SystemExit:
+        raise
+    except Exception as e:
+        LOG.exception("EVAQ stopped because of an error")
+        if "--self-test" not in (sys.argv[1:] if argv is None else argv):
+            message(APP_NAME, f"EVAQ stopped because of an error: {e.__class__.__name__}: {e}\n\n"
+                              f"Details are in {default_data_dir() / 'evaq.log'}", warning=True)
+        return 4
 
 
 def _browser_mode(url: str, reason: str, server: ServerThread) -> None:

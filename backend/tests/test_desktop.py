@@ -200,3 +200,26 @@ def test_second_start_brings_the_window_forward(tmp_path, monkeypatch):
         assert focused == [1] and opened == []
     finally:
         srv.stop()
+
+
+def test_self_test_reports_a_window_that_cannot_open(launch):
+    run, calls, data = launch
+    out = data / "selftest"
+
+    def broken(*a, **k):
+        raise FileNotFoundError("Cannot find win-arm64")
+
+    code = run(["--self-test", str(out)], window=broken)
+    assert code == 1
+    res = json.loads((out / "result.json").read_text())
+    assert res["passed"] is False and "win-arm64" in res["error"] and res["server_stopped"] is True
+    assert "browser" not in calls
+
+
+def test_unexpected_error_is_shown_not_raised(monkeypatch):
+    shown = []
+    monkeypatch.setattr(desktop, "main", lambda argv=None: 1 / 0)
+    monkeypatch.setattr(desktop, "message", lambda title, text, warning=False: shown.append(text))
+    assert desktop.safe_main([]) == 4
+    assert "ZeroDivisionError" in shown[0]
+    assert desktop.safe_main(["--self-test", "x"]) == 4 and len(shown) == 1
