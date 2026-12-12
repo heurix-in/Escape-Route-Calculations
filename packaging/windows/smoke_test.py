@@ -7,6 +7,12 @@ PDF / Word / Excel reports build (ReportLab, python-docx, openpyxl), a DXF drawi
 and the program stops again.
 
     python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe
+    python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe --window   # EVAQ's own window (needs a desktop)
+
+--window starts the program in its window self-test: the window opens (Edge WebView2), the screens draw,
+the page can call EVAQ, WebGL and video recording are available, the PDF / Word / Excel reports and a
+blob file download through the window, the 3D view draws, a screenshot is taken, and closing the window
+stops the server. The results go to <temp>/evaq-window-*/result.json and are printed.
 """
 from __future__ import annotations
 
@@ -67,8 +73,42 @@ def tiny_dxf() -> bytes:
                       "0", "SECTION", "2", "ENTITIES", *ent, "0", "ENDSEC", "0", "EOF", ""]).encode()
 
 
+def window_test(exe: str) -> int:
+    port = spare_port()
+    out = tempfile.mkdtemp(prefix="evaq-window-")
+    t0 = time.time()
+    log = open(os.path.join(out, "console.log"), "w")
+    proc = subprocess.Popen([exe, "--self-test", out, "--new-instance", "--port", str(port), "--data-dir", out],
+                            stdout=log, stderr=subprocess.STDOUT)
+    try:
+        code = proc.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        code = "timeout"
+    log.close()
+    res_file = os.path.join(out, "result.json")
+    res = json.load(open(res_file, encoding="utf-8")) if os.path.isfile(res_file) else {}
+    print(json.dumps(res, indent=2))
+    print(f"self-test folder: {out}")
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as f:
+            f.write(f"window_dir={out}\n")
+    if code != 0 or not res.get("passed") or not res.get("server_stopped"):
+        print("---- EVAQ log ----")
+        for name in ("evaq.log", "console.log"):
+            fp = os.path.join(out, name)
+            if os.path.isfile(fp):
+                print(open(fp, encoding="utf-8", errors="replace").read()[-6000:])
+        raise SystemExit(f"window self-test failed (exit code {code})")
+    print(f"[ok] window self-test passed in {time.time() - t0:.1f} s")
+    return 0
+
+
 def main() -> int:
     exe = os.path.abspath(sys.argv[1])
+    if "--window" in sys.argv[2:]:
+        return window_test(exe)
     port = spare_port()
     base = f"http://127.0.0.1:{port}"
     data_dir = tempfile.mkdtemp(prefix="evaq-smoke-")

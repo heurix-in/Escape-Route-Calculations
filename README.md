@@ -47,13 +47,21 @@ uploads one artifact, `EVAQ-windows-<version>`, holding:
 attaches the files to that tag's GitHub Release. While the repository is public, releases and artifacts can be
 downloaded by anyone, so tag only when that is what you want.
 
-**Running it:** double-click `EVAQ.exe` (or the Start menu entry). A console window opens, shows the address
-(normally `http://127.0.0.1:8000`) and opens EVAQ in your default browser. EVAQ listens on this computer only.
-Close the console window, or press Ctrl+C in it, to stop EVAQ. Starting it again while it runs just opens the browser.
+**Running it:** double-click `EVAQ.exe` (or the Start menu entry). EVAQ opens in its own window, titled
+"EVAQ - Escape Route & Evacuation Time Analysis", with no browser and no console. Everything happens in that window:
+uploads, the 3D view and its video recording, and the Word/PDF/Excel/CSV downloads, which ask where to save
+(a *Save As* box, starting in your Downloads folder). Links to outside websites open in your normal browser.
+Closing the window stops EVAQ. Starting it again while it runs brings the open window to the front. The window
+remembers its size. EVAQ listens on this computer only (`127.0.0.1`, normally port 8000).
 
-* Projects are kept in `%LOCALAPPDATA%\EVAQ\data` (log: `%LOCALAPPDATA%\EVAQ\evaq.log`); uninstalling keeps them.
-* Options: `EVAQ.exe --port 8123`, `--data-dir D:\EVAQ-data`, `--no-browser`, `--version`. The usual `EVAQ_*`
-  environment variables (e.g. `EVAQ_AUTH=1`) still apply.
+* The window uses the **Microsoft Edge WebView2 Runtime**, which Windows 10 and 11 normally already have. The installer
+  installs it from Microsoft when it is missing (needs internet). If it is still missing, EVAQ says so and opens in the
+  browser instead, as before.
+* Projects are kept in `%LOCALAPPDATA%\EVAQ\data` (log: `%LOCALAPPDATA%\EVAQ\evaq.log`; window settings in
+  `%LOCALAPPDATA%\EVAQ\ui`); uninstalling keeps them.
+* Options: `EVAQ.exe --browser` (old behaviour: open in the default browser; or set `EVAQ_BROWSER=1`), `--port 8123`,
+  `--data-dir D:\EVAQ-data`, `--no-browser` (server only, nothing opens; stop it from Task Manager), `--new-instance`,
+  `--version`. The usual `EVAQ_*` environment variables (e.g. `EVAQ_AUTH=1`) still apply.
 * **OCR** of scanned drawings needs [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) installed separately;
   EVAQ finds it on `PATH` or in `C:\Program Files\Tesseract-OCR`. Without it, scanned plans still load but their text is not read.
 * **Server-side MP4/WebM export** of agent runs needs `ffmpeg.exe` on `PATH`; it is not bundled. Without it, use
@@ -65,13 +73,14 @@ Build it yourself on Windows (Python 3.12, Node 22):
 
 ```powershell
 cd frontend; npm ci; npm run build; cd ..
-pip install -r backend/requirements-dev.txt "pyinstaller>=6.10"
+pip install -r backend/requirements-dev.txt -r packaging/windows/requirements-desktop.txt "pyinstaller>=6.10"
 pyinstaller --noconfirm --clean packaging/windows/evaq.spec       # -> dist\EVAQ\EVAQ.exe
 python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe          # starts it, runs the demo, builds reports, stops it
-iscc /DAppVersion=1.0.0 packaging\windows\evaq.iss                # installer (needs Inno Setup 6)
+python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe --window # opens the window, checks downloads/3D/links, closes it
+iscc /DAppVersion=1.0.1 packaging\windows\evaq.iss                # installer (needs Inno Setup 6)
 ```
 
-From source on any OS the same launcher is `cd backend && python -m evaq.desktop`.
+From source the same launcher is `cd backend && python -m evaq.desktop` (window on Windows with `pywebview` installed; elsewhere use `--browser`).
 
 ## Typical workflow
 

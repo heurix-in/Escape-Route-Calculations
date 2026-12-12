@@ -43,6 +43,14 @@ NATIVE = [
     ("libjpeg-turbo, libpng, zlib, libtiff, libwebp, freetype, lcms2, openjpeg", "bundled with Pillow",
      "IJG / zlib / libpng / BSD / FTL", "PIL/*.dll", ""),
     ("libxml2, libxslt", "bundled with lxml", "MIT", "lxml/*.pyd", ""),
+    ("Microsoft Edge WebView2 SDK (Microsoft.Web.WebView2.Core.dll, Microsoft.Web.WebView2.WinForms.dll, "
+     "WebView2Loader.dll)", "bundled with pywebview", "BSD-3-Clause (Microsoft)", "webview/lib/",
+     "Microsoft's WebView2 SDK licence allows redistribution in binary form with the copyright notice."),
+    ("Python.Runtime.dll (pythonnet)", "bundled with pythonnet", "MIT", "pythonnet/runtime/", ""),
+    ("Microsoft Edge WebView2 Runtime bootstrapper (MicrosoftEdgeWebview2Setup.exe)", "Evergreen",
+     "Microsoft Software License Terms (WebView2 Runtime)", "installer only (runs if the PC lacks WebView2)",
+     "Microsoft permits distributing the Evergreen bootstrapper with an application. The runtime itself is "
+     "downloaded from Microsoft and is not part of EVAQ. Not open source: keep for review."),
 ]
 
 COPYLEFT = re.compile(r"\b(A?GPL|LGPL|MPL|EPL|CDDL|EUPL|OSL|SSPL|copyleft)\b", re.I)
@@ -201,8 +209,14 @@ def main() -> int:
         print("warning: frontend/node_modules missing - screens' packages not listed", file=sys.stderr)
     for name, ver, lic, where, note in NATIVE:
         rows.append(dict(component=name, version=ver, licence=lic, kind="native library", where=where,
-                         flag="REVIEW" if COPYLEFT.search(lic) else "", note=note))
-        blocks.append((f"{name} ({ver}) - {lic}", f"Carried inside: {where}. {note}".strip()))
+                         flag="REVIEW" if COPYLEFT.search(lic) or "Microsoft Software License" in lic else "",
+                         note=note))
+        text = f"Carried inside: {where}. {note}".strip()
+        if name.startswith("Microsoft Edge WebView2 SDK"):
+            sdk = Path(__file__).with_name("WEBVIEW2-SDK-LICENSE.txt")
+            if sdk.is_file():
+                text += "\n\n" + sdk.read_text(encoding="utf-8")
+        blocks.append((f"{name} ({ver}) - {lic}", text))
 
     with open(args.txt, "w", encoding="utf-8") as f:
         f.write("EVAQ - third-party software notices\n" + "=" * 40 + "\n\n"
