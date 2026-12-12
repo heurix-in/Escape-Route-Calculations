@@ -151,6 +151,8 @@ class Location(BaseModel):
     source: str = "manual"
     confidence: float = 1.0
     reason: str = Field("", description="Why the point was suggested (drawing label, symbol, door marker...)")
+    review_flags: list[str] = Field(default_factory=list, description="Checks a suggested point failed (far from the "
+                                    "network, two routes equally near, moved out of an obstacle...) – for the engineer's review")
     area_id: Optional[str] = Field(None, description="Area this location belongs to (default: the area that contains it)")
     criteria_id: Optional[str] = Field(None, description="Acceptance criteria set for this location (overrides its area's)")
 
@@ -214,6 +216,8 @@ class Destination(BaseModel):
     source: str = "manual"
     confidence: float = 1.0
     reason: str = Field("", description="Why the point was suggested (drawing label, symbol, door marker...)")
+    review_flags: list[str] = Field(default_factory=list, description="Checks a suggested point failed (far from the "
+                                    "network, two routes equally near, moved out of an obstacle...) – for the engineer's review")
 
 
 class DrawingModel(BaseModel):

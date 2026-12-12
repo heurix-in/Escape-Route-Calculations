@@ -590,6 +590,7 @@ def suggest_points(classes: dict, texts: list[dict], excl: list, mpu: float, gre
                    green_termini: list[dict], shapes: list[dict], blk: Blocker, route_ends: Optional[list] = None,
                    from_labels: bool = False) -> dict:
     locs, dests = [], []
+    skipped_labels: list = []
     lab = [t for t in texts if not _text_excluded(t, excl)]
     # --- muster points
     small_shapes = [s for s in shapes if s["poly"].area * mpu * mpu < 2500 and not _in_any(s["poly"].centroid.coords[0], excl)]
@@ -703,7 +704,14 @@ def suggest_points(classes: dict, texts: list[dict], excl: list, mpu: float, gre
                              reason="start of a drawn escape route" + (f", nearest label '{nm}' {dist_m:.0f} m away"
                                                                        if nm != "Escape route start" else "")))
     elif from_labels:
-        # no outlines and no drawn routes (scanned sheet): use the area / building labels themselves
+        # no drawn routes (scanned sheet): labels that no outline answered for. Scan fix: a label inside an
+        # area or building outline, or naming a point already suggested from an outline, adds nothing (it
+        # used to add a second, lower-confidence point at the label itself, which could sit inside the
+        # building and give an access leg straight through it). A label point is never left inside an
+        # obstacle: it moves to the nearest free spot within LABEL_FREE_SEARCH_M or is dropped.
+        outline_polys = [a["poly"] for a in classes["areas"]] + [b["poly"] for b in classes["obstacles"]
+                                                                  if b["kind"] == "building"]
+        label_pts: list = []
         for t in lab:
             txt = t["text"].strip()
             if len(txt) > 40 or MUSTER_RE.search(txt) or not (AREA_RE.search(txt) or BUILDING_RE.search(txt)):
@@ -716,15 +724,101 @@ def suggest_points(classes: dict, texts: list[dict], excl: list, mpu: float, gre
                 q = min(near, key=lambda q: math.dist(q, c))
                 locs.append(dict(x=q[0], y=q[1], name=txt, confidence=0.6,
                                  reason=f"start of the drawn escape route nearest the label '{txt}'"))
-            else:
-                locs.append(dict(x=c[0], y=c[1], name=txt, confidence=0.35,
-                                 reason=f"position of the label '{txt}' – move to the working position"))
+                continue
+            if any(g.buffer(5.0 / mpu).contains(Point(c)) for g in outline_polys):
+                skipped_labels.append(dict(name=txt, why="inside an outline that has its own suggestion"))
+                continue
+            if any(_same_name(txt, l["name"]) and math.dist(c, (l["x"], l["y"])) * mpu <= 200 for l in locs):
+                skipped_labels.append(dict(name=txt, why="names a point already suggested"))
+                continue
+            flags = ["label_position_only"]
+            p = c
+            if not blk.free_point(p):
+                p = _nearest_free(c, blk, mpu, LABEL_FREE_SEARCH_M)
+                if p is None:
+                    skipped_labels.append(dict(name=txt, why="label lies inside an obstacle with no free space near it"))
+                    continue
+                flags.append("moved_out_of_obstacle")
+            label_pts.append(dict(x=p[0], y=p[1], name=txt, confidence=0.35, review_flags=flags,
+                                  reason=f"position of the label '{txt}' – no outline found; move to the working position"))
+        # two label lines of one unit ('UNIT-200' above 'DEHYDRATION') give one point
+        for lp in label_pts:
+            other = next((o for o in locs if o.get("review_flags") and "label_position_only" in o["review_flags"]
+                          and math.dist((o["x"], o["y"]), (lp["x"], lp["y"])) * mpu <= LABEL_JOIN_M), None)
+            if other is not None:
+                if lp["name"] not in other["name"]:
+                    other["name"] = (other["name"] + " " + lp["name"])[:60]
+                continue
+            locs.append(lp)
     merged_l = []
     for l in sorted(locs, key=lambda l: -l["confidence"]):
         if any(math.dist((l["x"], l["y"]), (o["x"], o["y"])) * mpu < 15 for o in merged_l):
             continue
         merged_l.append(l)
-    return dict(locations=merged_l, destinations=dests)
+    return dict(locations=merged_l, destinations=dests, skipped_labels=skipped_labels)
+
+
+LABEL_FREE_SEARCH_M = 30.0  # a label point inside an obstacle moves to the nearest free spot within this distance
+LABEL_JOIN_M = 25.0  # label-only points of one unit closer than this are one point
+SUGGEST_LONG_LEG_M = 25.0  # suggested point further than this from any route or road: flagged for review
+SUGGEST_AMBIGUOUS_M = 5.0  # two unconnected routes within this distance of each other from the point: flagged
+
+_NAME_STOP = {"UNIT", "AREA", "BUILDING", "THE", "AND", "OF", "PLANT", "/", "-", "&"}
+
+
+def _name_words(s: str) -> set:
+    return {w for w in re.split(r"[\s/,()]+", s.upper()) if len(w) >= 2 and w not in _NAME_STOP}
+
+
+def _same_name(a: str, b: str) -> bool:
+    """Two labels name the same unit when one's significant words are mostly in the other."""
+    A, B = _name_words(a), _name_words(b)
+    if not A or not B:
+        return False
+    return len(A & B) / min(len(A), len(B)) >= 0.5
+
+
+def _nearest_free(c, blk: "Blocker", mpu: float, max_m: float):
+    for r in np.linspace(1.0, max_m, int(max_m)) / mpu:
+        ring = [(c[0] + r * math.cos(t), c[1] + r * math.sin(t)) for t in np.linspace(0, 2 * math.pi, 24, endpoint=False)]
+        ok = [q for q in ring if blk.free_point(q)]
+        if ok:
+            return ok[0]
+    return None
+
+
+def check_suggestions(points: list[dict], net_lines: list, blk: "Blocker", mpu: float) -> None:
+    """Scan fix: flag each suggested point for the engineer, using the same ideas as the Phase 1 connection
+    check – how far the point is from the network, whether the straight join crosses an obstacle, and whether
+    two different routes are about equally near (a snap to the wrong one changes the route). Confidence drops
+    by 0.1 per flag; nothing is moved or accepted."""
+    for p in points:
+        flags = list(p.get("review_flags") or [])
+        if not blk.free_point((p["x"], p["y"])):
+            flags.append("inside_obstacle")
+        if net_lines:
+            P = Point(p["x"], p["y"])
+            ds = sorted(((ls.distance(P) * mpu, k) for k, ls in enumerate(net_lines)))
+            d0, k0 = ds[0]
+            p["access_m"] = round(d0, 1)
+            if d0 > SUGGEST_LONG_LEG_M:
+                flags.append("far_from_network")
+            q = net_lines[k0].interpolate(net_lines[k0].project(P))
+            if blk.blocked_line([(p["x"], p["y"]), (q.x, q.y)]):
+                flags.append("straight_join_crosses_obstacle")
+            for d1, k1 in ds[1:]:
+                if d1 - d0 > SUGGEST_AMBIGUOUS_M:
+                    break
+                if net_lines[k1].distance(net_lines[k0]) * mpu > 1.0:
+                    flags.append("two_routes_equally_near")
+                    break
+        else:
+            flags.append("no_network_read")
+        p["review_flags"] = list(dict.fromkeys(flags))
+        hard = [f for f in p["review_flags"] if f not in ("label_position_only",)]
+        p["confidence"] = round(max(0.1, p["confidence"] - 0.1 * len(hard)), 2)
+        if hard:
+            p["reason"] = p["reason"] + " – check: " + ", ".join(f.replace("_", " ") for f in hard)
 
 
 def outside_point(poly, pt, mpu: float, dist_m: float = 1.5):
@@ -904,7 +998,9 @@ def connect_points(model, mpu: float, token: str, level: str = "L0", min_gap_m: 
             continue
         own = next((g for g in polys if g.buffer(1.0 / mpu).contains(P)), None)
         start = (p.x, p.y)
+        at_door = False
         if own is not None and own.exterior.distance(P) * mpu <= 1.5:
+            at_door = True
             # point at a door on the outline: step 1 m straight out of the wall, then route around the building
             q0 = own.exterior.interpolate(own.exterior.project(P))
             coords = list(own.exterior.coords)
@@ -928,7 +1024,10 @@ def connect_points(model, mpu: float, token: str, level: str = "L0", min_gap_m: 
             dx, dy = qq.x - q0.x, qq.y - q0.y
             nn = math.hypot(dx, dy) or 1.0
             start = (q0.x + dx / nn * 1.0 / mpu, q0.y + dy / nn * 1.0 / mpu)
-        legs = plan_leg(start, lines, blk, mpu, max_leg_m=max_leg_m, own=own.buffer(0.5 / mpu) if own is not None else None)
+        # from a door, people leave towards the nearest road; a second, longer leg across open ground
+        # (e.g. along the building wall to a road further away) is not added – an engineer can draw one
+        legs = plan_leg(start, lines, blk, mpu, max_leg_m=max_leg_m, own=own.buffer(0.5 / mpu) if own is not None else None,
+                        max_legs=1 if at_door else 2)
         if not legs:
             out["points_unreachable"].append(p.name)
             continue
@@ -1053,7 +1152,7 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
         if is_raster:
             from .raster_lines import read_raster
 
-            vec = read_raster(page, dpi=dpi)
+            vec = read_raster(page, dpi=dpi, texts=texts)
             # scans: lines are a pixel or two off and slightly wavy – looser merge and pairing tolerances
             px = 72.0 / dpi
             roads = find_roads(vec["segs"], mpu, excl, merge_off_tol=SCAN_MERGE_OFF_PX * px,
@@ -1077,7 +1176,10 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
             summary["notes"].append(
                 f"Scanned sheet without green escape routes: {len(roads)} road pieces read from parallel line pairs "
                 f"on the image (sheet skew {vec.get('skew_deg', 0):+.2f}°), {len(edges)} centre-line segments – "
-                "check every road against the drawing; only horizontal and vertical roads are read from scans")
+                "check every road against the drawing"
+                + (f"; {vec.get('sloping_lines', 0)} sloping line(s) read" if vec.get("sloping_lines") else "")
+                + (f"; {vec.get('dashed_outlines', 0)} dashed outline(s) read as unit limits" if vec.get("dashed_outlines") else "")
+                + "; curved roads are not read from scans")
             summary["skew_deg"] = vec.get("skew_deg")
             # white road surfaces enclosed by the road edge lines are not outlines of anything
             if edges:
@@ -1136,6 +1238,13 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
             l["x"], l["y"] = building_exit(l.pop("poly"), net_lines, mpu)
         l.pop("poly", None)
         l.pop("building", None)
+    if is_raster and mode == "roads":
+        # scanned sheet read from roads: every suggestion is checked against the network before review
+        check_suggestions(sug["locations"], net_lines, blk, mpu)
+        check_suggestions(sug["destinations"], net_lines, blk, mpu)
+        if sug.get("skipped_labels"):
+            summary["notes"].append(f"{len(sug['skipped_labels'])} label(s) gave no extra start point "
+                                    "(inside an outline already suggested, a repeat of a suggested name, or inside an obstacle)")
     # 4. scale
     scale = scale_check(candidates or [], texts, confirmed_mpu)
     summary.update(
@@ -1144,6 +1253,8 @@ def read_plot_plan(page, texts: list[dict], mpu: float, is_raster: bool, dpi: fl
         restricted=sum(1 for z in zones if z["kind"] == "restricted"), areas=len(classes["areas"]),
         door_markers=len(classes["doors"]), suggested_locations=len(sug["locations"]),
         suggested_destinations=len(sug["destinations"]), excluded_sheet_regions=len(excl),
+        suggestions_flagged=sum(1 for p in sug["locations"] + sug["destinations"]
+                                if [f for f in p.get("review_flags", []) if f != "label_position_only"]),
         needs_review=sum(1 for e in edges if e.get("needs_review")), scale=scale["status"],
     )
     return dict(nodes=nodes, edges=edges, zones=zones, locations=sug["locations"], destinations=sug["destinations"],

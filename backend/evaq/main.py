@@ -576,11 +576,13 @@ def interpret_auto(pid: str, did: str, req: AutoReq):
         for i, l in enumerate(res["locations"]):
             m.locations.append(Location(id=f"{token}L{i + 1}", name=l["name"][:60] or f"Suggested start {i + 1}", x=l["x"],
                                         y=l["y"], level=req.level, status="proposed", source="drawing",
-                                        confidence=l["confidence"], reason=l["reason"]))
+                                        confidence=l["confidence"], reason=l["reason"],
+                                        review_flags=l.get("review_flags", [])))
         for i, t in enumerate(res["destinations"]):
             m.destinations.append(Destination(id=f"{token}D{i + 1}", name=t["name"][:60] or f"Suggested muster {i + 1}",
                                               x=t["x"], y=t["y"], level=req.level, status="proposed", source="drawing",
-                                              confidence=t["confidence"], reason=t["reason"]))
+                                              confidence=t["confidence"], reason=t["reason"],
+                                              review_flags=t.get("review_flags", [])))
         if req.connect:
             connect = plotplan.connect_points(m, mpu, token=token + "x", level=req.level)
         store.save_model(pid, did, m)

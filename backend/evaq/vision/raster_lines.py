@@ -23,9 +23,21 @@ Pipeline (all steps on a page rendered at ``dpi``):
    containing several diagonal strokes are marked hatched.
 5. Everything is mapped back to page units on the original (skewed) page.
 
-Only horizontal and vertical lines (after deskew) are read: diagonal and
-curved roads are not. Confidence is set lower than for vector sheets and all
-results are proposed for the engineer to check.
+Scan fix (Phase 5 part A):
+
+6. Sloping lines: straight lines at any other angle are found with a
+   probabilistic Hough transform on the ink left after the horizontal and
+   vertical lines are taken out, kept only when at least ``DIAG_MIN_COVER`` of
+   the line is inked within 1 px (chords of circles and arcs fail this) and
+   the line is at least ``DIAG_MIN_MM`` of paper long. Lines inside hatched
+   outlines (hatching) are dropped.
+7. Dashed and chain outlines (battery limits of process units): dashes are
+   joined with a short closing along each axis, text is masked out first, and
+   the enclosed regions become outlines marked ``dashed`` so a labelled unit
+   gets its own area, as on vector sheets.
+
+Curved roads are still not read. Confidence is set lower than for vector
+sheets and all results are proposed for the engineer to check.
 """
 from __future__ import annotations
 
@@ -42,6 +54,11 @@ INK_THRESHOLD = 195  # 0-255; road edges ~165, grid lines and building fill ~215
 MIN_LINE_MM = 12.0  # shortest straight run kept (mm of paper): drops dashes, text and arcs
 DARK_SPLIT = 120  # ink darker than this is "dark" (walls), lighter is "grey" (road edges)
 SPECK_PX = 6
+DIAG_MIN_MM = 20.0  # shortest sloping line kept (mm of paper)
+DIAG_MIN_COVER = 0.92  # share of a sloping line that must be inked within 1 px
+DIAG_MIN_ANGLE = 3.0  # degrees away from horizontal / vertical before a line counts as sloping
+DASH_GAP_MM = 3.0  # dash gaps up to this length (mm of paper) are joined when reading dashed outlines
+DASH_MIN_MM = 20.0  # shortest dashed run kept (mm of paper)
 
 
 def _rot(M, pts):
@@ -69,7 +86,8 @@ def deskew_angle(mask: np.ndarray, zoom: float) -> float:
 
 
 def read_raster(page, dpi: float = 150, ink_threshold: int = INK_THRESHOLD, min_line_mm: float = MIN_LINE_MM,
-                img: Optional[np.ndarray] = None, zoom: Optional[float] = None) -> dict:
+                img: Optional[np.ndarray] = None, zoom: Optional[float] = None, texts: Optional[list] = None,
+                sloping: bool = True, dashed_outlines: bool = True) -> dict:
     if img is None:
         img, zoom = render_page(page, dpi)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -200,5 +218,116 @@ def read_raster(page, dpi: float = 150, ink_threshold: int = INK_THRESHOLD, min_
                 continue
             shapes.append(dict(poly=poly, style=("raster", "dark", "[] 0"), fill=fill, di=-(100000 + i), green=False,
                                dashed=False, hatched=i in hatched_ids))
+    # text boxes (OCR) on the de-skewed image: kept out of the sloping-line and dashed-outline search
+    tmask = np.zeros_like(D)
+    for t in texts or []:
+        x0, y0, x1, y1 = t["bbox"]
+        quad = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float) * zoom
+        q = _rot(Mi, quad).astype(np.int32)
+        cv2.fillPoly(tmask, [q], 255)
+    if texts:
+        tmask = cv2.dilate(tmask, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+
+    # ---- sloping lines -------------------------------------------------------
+    n_sloping = 0
+    if sloping:
+        hv = np.zeros_like(D)
+        for orient in ("h", "v"):
+            ker = cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1) if orient == "h" else (1, k))
+            hv |= cv2.morphologyEx(D, cv2.MORPH_OPEN, ker)
+        resid = D.copy()
+        resid[cv2.dilate(hv, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))) > 0] = 0
+        resid[tmask > 0] = 0
+        near = cv2.dilate(D, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        kd_len = max(30, int(round(DIAG_MIN_MM / 25.4 * 72 * zoom)))
+        hl = cv2.HoughLinesP(resid, 1, np.pi / 720, threshold=int(0.5 * kd_len), minLineLength=kd_len, maxLineGap=6)
+        cand = []
+        for x1, y1, x2, y2 in (np.asarray(hl).reshape(-1, 4) if hl is not None else []):
+            a = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180
+            off = min(a % 90, 90 - a % 90)
+            if off < DIAG_MIN_ANGLE:
+                continue
+            L = math.hypot(x2 - x1, y2 - y1)
+            nS = int(L)
+            xs = np.clip(np.round(np.linspace(x1, x2, nS)).astype(int), 0, w - 1)
+            ys = np.clip(np.round(np.linspace(y1, y2, nS)).astype(int), 0, h - 1)
+            if np.mean(near[ys, xs] > 0) < DIAG_MIN_COVER:
+                continue
+            cand.append(((float(x1), float(y1)), (float(x2), float(y2))))
+        from .segments import merge_collinear
+
+        merged = merge_collinear(cand, ang_tol=1.0, off_tol=2.5, gap_tol=10.0)
+        hatch_polys = [sh["poly"] for sh in shapes if sh.get("hatched")]
+        for a_px, b_px in merged:
+            if math.dist(a_px, b_px) < kd_len:
+                continue
+            nS = int(math.dist(a_px, b_px))
+            xs = np.clip(np.round(np.linspace(a_px[0], b_px[0], nS)).astype(int), 0, w - 1)
+            ys = np.clip(np.round(np.linspace(a_px[1], b_px[1], nS)).astype(int), 0, h - 1)
+            vals = np.sort(Dg[ys, xs])
+            dark = float(np.mean(vals[: max(1, len(vals) // 2)]))
+            pa, pb = to_page([a_px, b_px])
+            mid = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
+            from shapely.geometry import Point as _P
+
+            if any(hp.buffer(2.0).contains(_P(mid)) for hp in hatch_polys):
+                continue  # hatching
+            style = ("raster", "dark" if dark < DARK_SPLIT else "grey", "[] 0")
+            segs.append(dict(a=pa, b=pb, style=style, op="l", di=-(len(segs) + 1), green=False,
+                             darkness=round(dark, 1), thickness_px=1.0, sloping=True))
+            n_sloping += 1
+
+    # ---- dashed / chain outlines ---------------------------------------------
+    n_dashed = 0
+    if dashed_outlines:
+        gap = max(5, int(round(DASH_GAP_MM / 25.4 * 72 * zoom)))
+        kmin = max(30, int(round(DASH_MIN_MM / 25.4 * 72 * zoom)))
+        Dt = D.copy()
+        Dt[tmask > 0] = 0
+        solid = np.zeros_like(D)
+        for orient in ("h", "v"):
+            ker = cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1) if orient == "h" else (1, k))
+            solid |= cv2.morphologyEx(D, cv2.MORPH_OPEN, ker)
+        solid_d = cv2.dilate(solid, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        dash = np.zeros_like(D)
+        for orient in ("h", "v"):
+            kc = cv2.getStructuringElement(cv2.MORPH_RECT, (gap, 1) if orient == "h" else (1, gap))
+            ko = cv2.getStructuringElement(cv2.MORPH_RECT, (kmin, 1) if orient == "h" else (1, kmin))
+            C = cv2.morphologyEx(cv2.morphologyEx(Dt, cv2.MORPH_CLOSE, kc), cv2.MORPH_OPEN, ko)
+            n, lab, st, _ = cv2.connectedComponentsWithStats(C, 8)
+            for i in range(1, n):
+                x, y, ww, hh, area = st[i]
+                long_side, short_side = (ww, hh) if orient == "h" else (hh, ww)
+                if long_side < kmin or short_side > 6:
+                    continue
+                comp = lab[y:y + hh, x:x + ww] == i
+                ink_frac = float(np.mean(Dt[y:y + hh, x:x + ww][comp] > 0))
+                solid_frac = float(np.mean(solid_d[y:y + hh, x:x + ww][comp] > 0))
+                if 0.3 <= ink_frac <= 0.93 and solid_frac < 0.5:
+                    dash[y:y + hh, x:x + ww][comp] = 255
+        if dash.any():
+            dclosed = cv2.dilate(dash, cv2.getStructuringElement(cv2.MORPH_RECT, (2 * gap + 1, 2 * gap + 1)))
+            dclosed = cv2.erode(dclosed, cv2.getStructuringElement(cv2.MORPH_RECT, (2 * gap - 3, 2 * gap - 3)))
+            dc, dh = cv2.findContours(dclosed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            if dh is not None:
+                for i, c in enumerate(dc):
+                    if dh[0][i][3] == -1:
+                        continue
+                    area_px = cv2.contourArea(c)
+                    if area_px < 2000 or area_px > 0.5 * page_px:
+                        continue
+                    approx = cv2.approxPolyDP(c, 2.0, True)[:, 0, :].astype(float)
+                    if len(approx) < 3:
+                        continue
+                    try:
+                        poly_px = Polygon(approx).buffer(1.0, join_style=2)
+                        poly = Polygon(to_page(list(poly_px.exterior.coords))).buffer(0)
+                    except Exception:
+                        continue
+                    if poly.is_empty or poly.geom_type != "Polygon":
+                        continue
+                    shapes.append(dict(poly=poly, style=("raster", "grey", "dashed"), fill=None, di=-(200000 + i),
+                                       green=False, dashed=True, hatched=False))
+                    n_dashed += 1
     return dict(segs=segs, shapes=shapes, skew_deg=round(skew, 3), zoom=zoom, ink_threshold=ink_threshold,
-                min_line_mm=min_line_mm)
+                min_line_mm=min_line_mm, sloping_lines=n_sloping, dashed_outlines=n_dashed)
