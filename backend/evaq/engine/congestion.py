@@ -35,6 +35,22 @@ so results are identical to the earlier model whenever no link fills up.
 Storage is counted per direction of travel; counter-flow on the same walkway
 is not combined.
 
+Phase 4 additions (all off unless asked for, so earlier results are unchanged):
+
+* per-person parameters (start time, speed factor, head count) for the
+  uncertainty runs,
+* scenario routes and a hazard field: routes come from the time-dependent
+  scenario routing, and anybody who enters a segment after the hazard has
+  reached it is counted as "caught by the hazard",
+* the Phase 4 response time line (detection + alarm + pre-movement per person
+  category) sets each person's start when it is enabled,
+* congestion-based (dynamic) rerouting: a person about to join a link whose
+  expected entry wait is above a threshold compares the remaining route with
+  the best alternative, using the waits known at that moment, and switches
+  when the alternative saves more than the threshold (limited number of
+  switches per person). Waits are evaluated at exact clock times, so the
+  segment-split and time-step independence is kept.
+
 Everybody is accounted for: persons without a viable route are reported as
 stranded, and a total clearance time is only given when everybody reached a
 destination.
@@ -56,7 +72,7 @@ from ..calibration import require_confirmed
 from ..models import Calibration, DrawingModel, Settings
 from .network import Overrides, build_network
 from .routing import route_location
-from .timing import arc_cost, pre_movement_delays, resolve_profile
+from .timing import MOBILITY_LIMITED, arc_cost, pre_movement_delays, resolve_profile
 
 INF = float("inf")
 
@@ -72,44 +88,104 @@ def _effective_width(kind: str, width: Optional[float], cs) -> tuple[float, floa
     return w, max(0.3, w - 2 * cs.boundary_layer_corridor_m)
 
 
+def _make_arc(d: dict, c, cs, nodes) -> dict:
+    w, we = _effective_width(d["kind"], d.get("width_m"), cs)
+    if d.get("connector"):
+        cap = INF
+    elif d["kind"] == "ladder":
+        cap = cs.ladder_flow_pps
+    elif d["kind"] == "stair":
+        cap = cs.max_specific_flow_stair * we
+    else:
+        cap = cs.max_specific_flow_corridor * we
+    head = d.get("head")
+    hn = nodes.get(head) if head else None
+    door_cap = None
+    if hn is not None and hn.type in ("door", "gate"):
+        dw = hn.width_m or cs.default_width_door_m
+        door_cap = cs.max_specific_flow_door * max(0.3, dw - 2 * cs.boundary_layer_door_m)
+    return dict(
+        edge_id=d["edge_id"], kind=d["kind"], width_m=w, eff_width_m=we, capacity_pps=cap,
+        length_m=max(c.distance_m if c is not None else d["plan_len_m"], 1e-3), door=head if door_cap else None,
+        door_capacity_pps=door_cap,
+        k=cs.k_stair if d["kind"] == "stair" else cs.k_corridor, connector=bool(d.get("connector")),
+        label=d.get("label", ""),
+    )
+
+
+def location_start_s(loc, settings: Settings) -> float:
+    """Start of movement for a location, excluding any stagger (seconds from t = 0)."""
+    cs = settings.congestion
+    if settings.response.enabled:
+        pre = sum(v for _, v in pre_movement_delays(settings, loc.category))
+    else:
+        pre = sum(v for _, v in pre_movement_delays(settings)) if cs.include_pre_movement else 0.0
+    return loc.start_delay_s + pre
+
+
 def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
-             overrides: Optional[Overrides] = None) -> dict:
+             overrides: Optional[Overrides] = None, *, routes: Optional[dict] = None,
+             person_params: Optional[dict] = None, hazard=None, net=None) -> dict:
+    """Run the crowd simulation.
+
+    ``routes``        – optional {location id: route result with node_path} (scenario routes)
+    ``person_params`` – optional {location id: [{"start_s": .., "speed_factor": ..}, ...]}; the list length is
+                        the head count used for that location (uncertainty runs)
+    ``hazard``        – optional engine.hazard.HazardField; persons entering a segment the hazard has
+                        reached are counted as caught by the hazard
+    """
     mpu = require_confirmed(calibration)
     ov = overrides or Overrides()
     cs = settings.congestion
-    net = build_network(model, mpu, settings, ov)
+    if net is None:
+        net = build_network(model, mpu, settings, ov)
     G = net.G
     nodes = {n.id: n for n in model.nodes}
-
-    pre = sum(v for _, v in pre_movement_delays(settings)) if cs.include_pre_movement else 0.0
+    rr = settings.rerouting
 
     # ---- routes -----------------------------------------------------------
     persons = []
+    profiles: dict = {}
+    no_ladder: dict = {}
+
+    def _seg(key, c):
+        move_t = c.walk_time_s + c.vertical_time_s
+        return dict(key=key, free_speed=(c.distance_m / move_t) if move_t > 1e-9 else 1e3, dwell=c.delay_s)
+
     loc_info = {}
     excluded_people = 0
     provisional_locs: list[str] = []
     planned_dest: dict[str, int] = defaultdict(int)
     arcs: dict[tuple, dict] = {}
     for order, loc in enumerate([l for l in model.locations if l.status == "confirmed"]):
-        r = route_location(net, loc, model, settings, ov, with_alternatives=False, keep_path=True)
-        start = loc.start_delay_s + pre + order * cs.stagger_interval_s
+        if routes is not None and loc.id in routes:
+            r = routes[loc.id]
+        else:
+            r = route_location(net, loc, model, settings, ov, with_alternatives=False, keep_path=True)
+        start = location_start_s(loc, settings) + order * cs.stagger_interval_s
         free = r.get("total_time_s")
         loc_info[loc.id] = dict(
             location_id=loc.id, name=loc.name, personnel=loc.personnel, status=r["status"],
             destination_id=r.get("destination_id"), destination_name=r.get("destination_name"),
             free_flow_travel_s=r.get("travel_time_s"),
-            free_flow_total_s=(round(free - r.get("pre_movement_s", 0) + start, 2) if free is not None else None),
+            free_flow_total_s=(round(free - r.get("pre_movement_s", 0) + start - r.get("start_offset_s", 0.0), 2)
+                               if free is not None else None),
             start_time_s=round(start, 2), arrivals=[], flags=list(r.get("flags", [])),
         )
         if "provisional" in r.get("flags", []):
             provisional_locs.append(loc.id)
+        pp = (person_params or {}).get(loc.id)
+        head_count = len(pp) if pp is not None else loc.personnel
+        loc_info[loc.id]["personnel"] = head_count
         if "node_path" not in r:
-            excluded_people += loc.personnel
-            loc_info[loc.id]["stranded"] = loc.personnel
+            excluded_people += head_count
+            loc_info[loc.id]["stranded"] = head_count
             loc_info[loc.id]["reason"] = "; ".join(w for w in r.get("warnings", []) if w) or r["status"]
             continue
-        planned_dest[r["destination_id"]] += loc.personnel
+        planned_dest[r["destination_id"]] += head_count
         profile = resolve_profile(loc.category, settings)
+        profiles[loc.id] = profile
+        no_ladder[loc.id] = loc.category in MOBILITY_LIMITED or profile.id in MOBILITY_LIMITED
         path = r["node_path"]
         route = []
         for u, v in zip(path, path[1:]):
@@ -117,36 +193,51 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
             c = arc_cost(d, profile, settings)
             key = (u, v)
             if key not in arcs:
-                w, we = _effective_width(d["kind"], d.get("width_m"), cs)
-                if d.get("connector"):
-                    cap = INF
-                elif d["kind"] == "ladder":
-                    cap = cs.ladder_flow_pps
-                elif d["kind"] == "stair":
-                    cap = cs.max_specific_flow_stair * we
-                else:
-                    cap = cs.max_specific_flow_corridor * we
-                head = d.get("head", v)
-                hn = nodes.get(head)
-                door_cap = None
-                if hn is not None and hn.type in ("door", "gate"):
-                    dw = hn.width_m or cs.default_width_door_m
-                    door_cap = cs.max_specific_flow_door * max(0.3, dw - 2 * cs.boundary_layer_door_m)
-                arcs[key] = dict(
-                    edge_id=d["edge_id"], kind=d["kind"], width_m=w, eff_width_m=we, capacity_pps=cap,
-                    length_m=max(c.distance_m, 1e-3), door=head if door_cap else None, door_capacity_pps=door_cap,
-                    k=cs.k_stair if d["kind"] == "stair" else cs.k_corridor, connector=bool(d.get("connector")),
-                    label=d.get("label", ""),
-                )
-            move_t = c.walk_time_s + c.vertical_time_s
-            route.append(dict(key=key, free_speed=(c.distance_m / move_t) if move_t > 1e-9 else 1e3,
-                              dwell=c.delay_s))
-        for _ in range(loc.personnel):
-            persons.append(dict(loc=loc.id, route=route, idx=0, s=0.0, state="ready", clock=start, arrival=None,
-                                dest=r["destination_id"], ready_since=start, on=None))
+                arcs[key] = _make_arc(dict(d, head=d.get("head", v)), c, cs, nodes)
+            route.append(_seg(key, c))
+        if pp is None:
+            pp = [dict(start_s=None, speed_factor=1.0)] * loc.personnel
+        for prm in pp:
+            st = start if prm.get("start_s") is None else prm["start_s"] + order * cs.stagger_interval_s
+            persons.append(dict(loc=loc.id, route=route, idx=0, s=0.0, state="ready", clock=st, arrival=None,
+                                dest=r["destination_id"], ready_since=st, on=None,
+                                vf=float(prm.get("speed_factor", 1.0)), switches=0, caught=None))
+        if pp and any(prm.get("start_s") is not None for prm in pp):
+            starts = [prm["start_s"] + order * cs.stagger_interval_s for prm in pp if prm.get("start_s") is not None]
+            loc_info[loc.id]["start_time_s"] = round(min(starts), 2)
+
+    # ---- dynamic rerouting: every arc of the network is a candidate --------------
+    allowed_dest: dict[str, set] = {}
+    if rr.enabled:
+        from .routing import destination_allowed
+
+        for loc in model.locations:
+            if loc.id not in profiles:
+                continue
+            prof = profiles[loc.id]
+            ok = set()
+            for dd in model.destinations:
+                if not dd.available or dd.id in ov.unavailable_destinations:
+                    continue
+                if not destination_allowed(dd, prof.id, loc.category):
+                    continue
+                if hazard is not None and not hazard.destination_usable(dd.id):
+                    continue
+                ok.add(f"destination:{dd.id}")
+            if settings.destination_mode == "assigned" and loc.assigned_destination \
+                    and f"destination:{loc.assigned_destination}" in ok:
+                ok = {f"destination:{loc.assigned_destination}"}
+            allowed_dest[loc.id] = ok
+        for u, v, d in G.edges(data=True):
+            if (u, v) not in arcs:
+                c0 = arc_cost(d, next(iter(profiles.values())) if profiles else resolve_profile("normal", settings),
+                              settings)
+                arcs[(u, v)] = _make_arc(dict(d, head=d.get("head", v)), c0, cs, nodes)
 
     # ---- links: chains of arcs through plain pass-through nodes -------------
     link_of = _build_links(G, arcs, nodes)
+    rerouted_persons = 0
+    switches_total = 0
     links: dict[tuple, dict] = {}
     for k, a in arcs.items():
         lk = link_of[k]
@@ -155,16 +246,91 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
         L["length_m"] += a["length_m"]
         L["eff_width_m"] = min(L["eff_width_m"], a["eff_width_m"])
     entry_door: dict[tuple, str] = {}
-    for p in persons:
-        prev_link = None
-        for i, seg in enumerate(p["route"]):
+
+    def _annotate(route, i0=0, prev_link=None, prev_key=None):
+        for i in range(i0, len(route)):
+            seg = route[i]
             lk = link_of[seg["key"]]
             seg["link"] = lk
             seg["entry"] = lk != prev_link
-            seg["door"] = arcs[p["route"][i - 1]["key"]]["door"] if i > 0 else None
+            pk = route[i - 1]["key"] if i > i0 else prev_key
+            seg["door"] = arcs[pk]["door"] if pk is not None else None
             if seg["entry"] and seg["door"]:
                 entry_door[lk] = seg["door"]
             prev_link = lk
+
+    seen_routes = set()
+    for p in persons:
+        if id(p["route"]) not in seen_routes:
+            seen_routes.add(id(p["route"]))
+            _annotate(p["route"])
+
+    def _reroute(p, c):
+        """Return a new remaining route for person p at time c, or None to keep the current one."""
+        i = p["idx"]
+        u0 = p["route"][i]["key"][0]
+        prof = profiles[p["loc"]]
+        targets = allowed_dest.get(p["loc"], set())
+        if not targets:
+            return None
+
+        def entry_wait(lk, t):
+            return max(0.0, next_free_link[lk] - t)
+
+        # remaining cost of the current route with the waits known now
+        t = c
+        prev = None
+        for seg in p["route"][i:]:
+            if seg["entry"] and seg["link"] != prev:
+                t += entry_wait(seg["link"], t)
+            t += arcs[seg["key"]]["length_m"] / (seg["free_speed"] * p["vf"]) + seg["dwell"]
+            prev = seg["link"]
+        current = t
+        # best alternative: earliest-arrival search with the known entry waits (and the hazard, if any)
+        best = {u0: c}
+        back = {}
+        hq = [(c, u0)]
+        done = set()
+        prev_link_at = {u0: link_of[p["route"][i - 1]["key"]] if i > 0 else None}
+        goal = None
+        while hq:
+            tu, u = heapq.heappop(hq)
+            if u in done:
+                continue
+            done.add(u)
+            if u in targets:
+                goal = u
+                break
+            for v in G.successors(u):
+                d = G.edges[u, v]
+                cst = arc_cost(d, prof, settings)
+                if cst is None:
+                    continue
+                if d.get("kind") == "ladder" and no_ladder[p["loc"]]:
+                    continue
+                lk = link_of.get((u, v))
+                if lk is None:
+                    continue
+                te = tu
+                if lk != prev_link_at.get(u):
+                    te += entry_wait(lk, tu)
+                if hazard is not None and te >= hazard.latest_entry(u, v, prof, settings):
+                    continue
+                move = cst.walk_time_s + cst.vertical_time_s
+                tv = te + move / p["vf"] + cst.delay_s
+                if tv < best.get(v, INF) - 1e-12:
+                    best[v] = tv
+                    back[v] = u
+                    prev_link_at[v] = lk
+                    heapq.heappush(hq, (tv, v))
+        if goal is None or best[goal] >= current - rr.threshold_s:
+            return None
+        path = [goal]
+        while path[-1] != u0:
+            path.append(back[path[-1]])
+        path.reverse()
+        new = [_seg((a, b), arc_cost(G.edges[a, b], prof, settings)) for a, b in zip(path, path[1:])]
+        return new, goal
 
     # ---- simulation ---------------------------------------------------------
     dt = cs.dt_s
@@ -229,6 +395,24 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
             key = seg["key"]
             a = arcs[key]
             if p["state"] == "ready":
+                if rr.enabled and seg["entry"] and p["switches"] < rr.max_switches \
+                        and max(0.0, next_free_link[seg["link"]] - c) > rr.threshold_s:
+                    alt = _reroute(p, c)
+                    if alt is not None:
+                        new, goal = alt
+                        i0 = p["idx"]
+                        p["route"] = p["route"][:i0] + new
+                        prev_lk = p["route"][i0 - 1]["link"] if i0 > 0 else None
+                        prev_key = p["route"][i0 - 1]["key"] if i0 > 0 else None
+                        _annotate(p["route"], i0, prev_lk, prev_key)
+                        p["dest"] = goal.split(":", 1)[1]
+                        if p["switches"] == 0:
+                            rerouted_persons += 1
+                        p["switches"] += 1
+                        switches_total += 1
+                        seg = p["route"][p["idx"]]
+                        key = seg["key"]
+                        a = arcs[key]
                 e = c
                 if seg["entry"]:
                     cap = arcs[links[seg["link"]]["first"]]["capacity_pps"]
@@ -280,6 +464,8 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                         p["on"] = tgt
                     else:
                         p["on"] = None
+                if hazard is not None and p["caught"] is None and e >= hazard.latest_entry(key[0], key[1], profiles[p["loc"]], settings):
+                    p["caught"] = dict(time_s=round(e, 1), edge_id=a["edge_id"])
                 p["state"] = "moving"
                 p["s"] = 0.0
                 p["clock"] = e
@@ -288,7 +474,7 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
                 seq += 1
                 continue
             # moving: walk until the end of the arc or the end of the step
-            v = seg["free_speed"]
+            v = seg["free_speed"] * p["vf"]
             if cs.use_density_speed and not a["connector"] and a["kind"] != "ladder":
                 L = links[seg["link"]]
                 others = max(0, dens.get(seg["link"], 0) - 1)
@@ -338,15 +524,20 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     unfinished = len(active)
     stranded = excluded_people
     population = len(persons) + stranded
+    caught_by_loc: dict[str, int] = defaultdict(int)
     for p in persons:
         if p["arrival"] is not None:
             loc_info[p["loc"]]["arrivals"].append(p["arrival"])
+        if p.get("caught"):
+            caught_by_loc[p["loc"]] += 1
 
     loc_results = []
     for li in loc_info.values():
         arr = li.pop("arrivals")
         li.setdefault("stranded", 0)
         li["evacuated"] = len(arr)
+        if hazard is not None:
+            li["caught_by_hazard"] = caught_by_loc.get(li["location_id"], 0)
         li["not_finished"] = (li["personnel"] - li["stranded"] - len(arr)) if li["stranded"] == 0 else 0
         if arr:
             li["congested_mean_s"] = round(sum(arr) / len(arr), 1)
@@ -471,6 +662,12 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
         bottlenecks=bottlenecks,
         destinations=dest_report,
         warnings=warnings,
+        **({"rerouting": dict(enabled=True, threshold_s=rr.threshold_s, max_switches=rr.max_switches,
+                              persons_rerouted=rerouted_persons, switches=switches_total)} if rr.enabled else {}),
+        **({"caught_by_hazard": sum(caught_by_loc.values()),
+            "caught_details": [dict(location_id=p["loc"], **p["caught"]) for p in persons if p.get("caught")][:200]}
+           if hazard is not None else {}),
+        **({"arrivals": arrivals} if person_params is not None else {}),
     )
 
 

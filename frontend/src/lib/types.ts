@@ -78,6 +78,41 @@ export interface Settings {
   congestion: Record<string, number | boolean>;
   vertical: VerticalSettings;
   escape: EscapeSettings;
+  response?: ResponseSettings;
+  uncertainty?: UncertaintySettings;
+  aset_rset?: { min_margin_s: number; sample_step_m: number };
+  rerouting?: { enabled: boolean; threshold_s: number; max_switches: number };
+}
+// ---- Phase 4 -------------------------------------------------------------
+export interface Distribution {
+  kind: "fixed" | "normal" | "lognormal" | "uniform" | "triangular";
+  mean?: number | null; sd?: number | null; min?: number | null; max?: number | null; mode?: number | null;
+}
+export interface PreMovement { category: string; pre_movement_s: number; distribution: Distribution; basis: string }
+export interface ResponseSettings {
+  enabled: boolean; detection_s: number; alarm_s: number; pre_movement: PreMovement[];
+  default_pre_movement_s: number; default_distribution: Distribution;
+}
+export interface UncertaintySettings {
+  iterations: number; clearance_iterations: number; seed: number; speed_factor: Distribution;
+  sample_pre_movement: boolean; people_variation_pct: number; percentiles: number[];
+  sensitivity_speed_pct: number; sensitivity_pre_movement_pct: number; sensitivity_response_pct: number;
+  sensitivity_people_pct: number;
+}
+export type HazardType = "thermal_radiation" | "toxic" | "flammable" | "overpressure" | "smoke_visibility";
+export interface ImpairmentLimit {
+  hazard_type: HazardType; value?: number | null; unit: string; basis?: string;
+  toxic_mode?: "concentration" | "toxic_load"; toxic_load?: number | null; toxic_exponent_n?: number | null;
+  exposure_time_s?: number | null;
+}
+export interface CoordinateMapping {
+  units: "page" | "m"; origin_page: number[]; ref_file: number[]; rotation_deg: number; y_up: boolean; scale: number;
+}
+export interface HazardScenario {
+  id: string; name: string; description: string; release_time_s: number; weather: string;
+  wind_from_deg: number | null; wind_label: string; drawing_north_deg: number; time_dependent: boolean;
+  destination_rule: "any_time" | "on_arrival"; footprints: any[]; limits: ImpairmentLimit[];
+  mapping: CoordinateMapping; import_log: any[]; source_files: string[];
 }
 export interface CriteriaSet {
   id: string; name: string; basis: string; max_travel_time_s: number | null; max_distance_m: number | null;

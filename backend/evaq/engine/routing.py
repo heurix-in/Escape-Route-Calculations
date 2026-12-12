@@ -205,7 +205,7 @@ def route_location(
     nodes_by_id = {n.id: n for n in model.nodes}
     dsts = {d.id: d for d in model.destinations}
     profile = resolve_profile(loc.category, settings)
-    pre = pre_movement_delays(settings)
+    pre = pre_movement_delays(settings, loc.category)
     pre_total = sum(v for _, v in pre)
     res: dict = dict(
         location_id=loc.id,
@@ -647,7 +647,20 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
     if settings.conditions.reduced_visibility:
         a.append(f"Reduced-visibility speed factor {settings.conditions.visibility_factor:g} applied to all segments.")
     pre = pre_movement_delays(settings)
-    if pre:
+    if settings.response.enabled:
+        r = settings.response
+        a.append("Response time line (from the start of the release, t = 0): detection "
+                 f"{r.detection_s:g} s, alarm {r.alarm_s:g} s, pre-movement per person category ("
+                 + ", ".join(f"{p.category} {p.pre_movement_s:g} s" for p in r.pre_movement)
+                 + (", " if r.pre_movement else "") + f"other categories {r.default_pre_movement_s:g} s). "
+                 "These replace the older reaction/alarm/decision/PPE allowances, which are not added again.")
+        if settings.delays.include_pre_movement:
+            a.append("The older pre-movement allowances are switched on but ignored because the response time line "
+                     "is enabled (no double counting).")
+        extra = [(l, v) for l, v in pre if l not in ("Detection", "Alarm") and not l.startswith("Pre-movement (")]
+        if extra:
+            a.append("Additional delays included: " + ", ".join(f"{l} {v:g} s" for l, v in extra) + ".")
+    elif pre:
         a.append("Additional delays included: " + ", ".join(f"{l} {v:g} s" for l, v in pre) + ".")
     else:
         a.append("No pre-movement (alarm, reaction, decision) allowance included.")
@@ -685,7 +698,7 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
         d.id for d in model.destinations
         if d.available and d.id not in ov.unavailable_destinations and not destination_allowed(d, profile.id, category)
     ]
-    pre = sum(v for _, v in pre_movement_delays(settings)) if include_pre_movement else 0.0
+    pre = sum(v for _, v in pre_movement_delays(settings, category)) if include_pre_movement else 0.0
     R = net.G.reverse(copy=False)
 
     def rw(u, v, d):  # reversed view: arc v->u in G

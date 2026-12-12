@@ -409,6 +409,83 @@ class Conditions(BaseModel):
     visibility_factor: float = 0.7
 
 
+# ---------------------------------------------------------------------------
+# Phase 4: response times, uncertainty, hazard scenarios
+# ---------------------------------------------------------------------------
+
+
+class Distribution(BaseModel):
+    """A sampled input for the uncertainty runs. Every value is a user input."""
+
+    kind: Literal["fixed", "normal", "lognormal", "uniform", "triangular"] = "fixed"
+    mean: Optional[float] = Field(None, description="normal / lognormal: mean (of the value itself, not its log)")
+    sd: Optional[float] = Field(None, description="normal / lognormal: standard deviation (of the value itself)")
+    min: Optional[float] = Field(None, description="uniform / triangular: lower limit; normal: truncation (default 0)")
+    max: Optional[float] = Field(None, description="uniform / triangular: upper limit; normal: optional truncation")
+    mode: Optional[float] = Field(None, description="triangular: most likely value")
+
+
+class PreMovement(BaseModel):
+    """Pre-movement (response) time of one person category, after the alarm."""
+
+    category: str
+    pre_movement_s: float = Field(0.0, description="Value used in the deterministic calculation (user input)")
+    distribution: Distribution = Field(default_factory=Distribution,
+                                       description="Spread used by the uncertainty runs (fixed = no spread)")
+    basis: str = "User input – not a regulatory or default value. Confirm against the project basis."
+
+
+class ResponseSettings(BaseModel):
+    """Phase 4 time line of an escape, measured from the start of the release (t = 0).
+
+    t_depart = detection + alarm + pre-movement(category)  [+ location start delay]
+    RSET     = t_depart + travel + route delays + congestion delay
+
+    When enabled, it replaces the older reaction / alarm recognition / decision /
+    PPE allowances (Settings.delays) so nothing is counted twice.
+    """
+
+    enabled: bool = False
+    detection_s: float = Field(0.0, description="Release to detection (user input)")
+    alarm_s: float = Field(0.0, description="Detection to general alarm (user input)")
+    pre_movement: list[PreMovement] = Field(default_factory=list)
+    default_pre_movement_s: float = Field(0.0, description="Used for categories not listed")
+    default_distribution: Distribution = Field(default_factory=Distribution)
+
+
+class UncertaintySettings(BaseModel):
+    """Monte Carlo over walking speed, pre-movement and head count (fixed seed: repeatable)."""
+
+    iterations: int = Field(200, ge=1, le=20000, description="Runs for individual escape times")
+    clearance_iterations: int = Field(40, ge=0, le=2000, description="Crowd simulations for the clearance time "
+                                                                       "(0 = clearance not sampled)")
+    seed: int = 20261212
+    speed_factor: Distribution = Field(default_factory=lambda: Distribution(kind="fixed", mean=1.0),
+                                       description="Multiplier on every walking, stair and ladder speed, per person")
+    sample_pre_movement: bool = Field(True, description="Sample each category's pre-movement distribution")
+    people_variation_pct: float = Field(0.0, ge=0.0, le=100.0,
+                                        description="Head count per location varied uniformly by ± this percentage")
+    percentiles: list[float] = Field(default_factory=lambda: [50.0, 90.0, 95.0])
+    sensitivity_speed_pct: float = Field(20.0, description="One-at-a-time sensitivity: speeds ± this %")
+    sensitivity_pre_movement_pct: float = Field(50.0, description="Sensitivity: pre-movement times ± this %")
+    sensitivity_response_pct: float = Field(50.0, description="Sensitivity: detection + alarm ± this %")
+    sensitivity_people_pct: float = Field(20.0, description="Sensitivity: head counts ± this % (clearance only)")
+
+
+class AsetRsetSettings(BaseModel):
+    min_margin_s: float = Field(0.0, description="Margin (ASET – RSET) below which a location is flagged "
+                                                  "(user input; 0 = flag only negative margins)")
+    sample_step_m: float = Field(1.0, gt=0, description="Spacing of the points checked along each route segment")
+
+
+class DynamicRerouting(BaseModel):
+    """Congestion-based rerouting in the crowd simulation (off by default)."""
+
+    enabled: bool = False
+    threshold_s: float = Field(10.0, description="Switch route only if the estimated arrival is at least this much earlier")
+    max_switches: int = Field(3, ge=0, description="Route changes allowed per person")
+
+
 class Settings(BaseModel):
     speed_profiles: dict[str, SpeedProfile] = Field(default_factory=default_speed_profiles)
     conditions: Conditions = Field(default_factory=Conditions)
@@ -437,6 +514,10 @@ class Settings(BaseModel):
     vertical: VerticalSettings = Field(default_factory=VerticalSettings)
     escape: EscapeAnalysisSettings = Field(default_factory=EscapeAnalysisSettings)
     access: AccessSettings = Field(default_factory=AccessSettings)
+    response: ResponseSettings = Field(default_factory=ResponseSettings)
+    uncertainty: UncertaintySettings = Field(default_factory=UncertaintySettings)
+    aset_rset: AsetRsetSettings = Field(default_factory=AsetRsetSettings)
+    rerouting: DynamicRerouting = Field(default_factory=DynamicRerouting)
 
 
 # ---------------------------------------------------------------------------
@@ -507,3 +588,100 @@ class Drawing(BaseModel):
         None, description="Summary and scale cross-check of the last automatic plot plan reading (Phase 2)")
     approved_at: Optional[str] = None
     notes: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: hazard scenarios (consequence results imported as hazard zones)
+# ---------------------------------------------------------------------------
+
+HazardType = Literal["thermal_radiation", "toxic", "flammable", "overpressure", "smoke_visibility"]
+
+# Units accepted per hazard type and the factor to the first (base) unit.
+HAZARD_UNITS: dict[str, dict[str, float]] = {
+    "thermal_radiation": {"kW/m2": 1.0, "W/m2": 0.001},
+    "toxic": {"ppm": 1.0},
+    "flammable": {"LFL_fraction": 1.0, "%LFL": 0.01},
+    "overpressure": {"bar": 1.0, "mbar": 0.001, "kPa": 0.01, "psi": 0.0689476},
+    "smoke_visibility": {"m": 1.0},
+}
+# smoke_visibility: a contour encloses the area where visibility is AT MOST its value (lower is worse);
+# every other type: a contour encloses the area where the value is AT LEAST its value.
+LOWER_IS_WORSE = {"smoke_visibility"}
+
+
+class HazardFootprint(BaseModel):
+    """One imported contour: the area where the hazard reaches ``value`` at ``time_s`` after the release."""
+
+    id: str
+    hazard_type: HazardType
+    value: float
+    unit: str
+    time_s: float = Field(0.0, description="Time after the release at which this footprint applies")
+    level: Optional[str] = Field(None, description="Drawing level; empty = applies on every level")
+    shape: Literal["contour", "grid"] = Field(
+        "contour", description="contour: an outline enclosing the area at or beyond 'value'; grid: a regular grid "
+                               "of values (see 'grid'), 'value' unused")
+    points: list[list[float]] = Field(default_factory=list,
+                                      description="Outer outline in the file's coordinates (mapped onto the drawing "
+                                                  "with the scenario's coordinate mapping)")
+    holes: list[list[list[float]]] = Field(default_factory=list)
+    grid: Optional[dict] = Field(None, description="x0, y0 (centre of the first cell), dx, dy, nx, ny, "
+                                                   "values (row-major, y then x; null = no data)")
+    source: str = ""
+    label: str = ""
+
+
+class ImpairmentLimit(BaseModel):
+    """Value at which a hazard impairs an escape route. Always a user input; blank = not assessed."""
+
+    hazard_type: HazardType
+    value: Optional[float] = None
+    unit: str
+    basis: str = "User input – not a regulatory value. Confirm against the project basis of design."
+    toxic_mode: Literal["concentration", "toxic_load"] = Field(
+        "concentration", description="toxic_load: limit given as a toxic load C^n·t, converted with the exposure time")
+    toxic_load: Optional[float] = Field(None, description="Toxic load limit in ppm^n·min")
+    toxic_exponent_n: Optional[float] = None
+    exposure_time_s: Optional[float] = Field(None, description="Exposure time used to convert the toxic load")
+
+
+class CoordinateMapping(BaseModel):
+    """How imported coordinates map onto the drawing.
+
+    page = origin_page + rotate(theta) applied to ((file - ref_file) x scale) / metres-per-page-unit,
+    with the file's y axis flipped when ``y_up`` (site / model coordinates point north-up while the
+    drawing page's y axis points down). ``units = 'page'`` takes the file's coordinates as page units.
+    """
+
+    units: Literal["m", "page"] = "m"
+    origin_page: list[float] = Field(default_factory=lambda: [0.0, 0.0])
+    ref_file: list[float] = Field(default_factory=lambda: [0.0, 0.0])
+    rotation_deg: float = Field(0.0, description="Anticlockwise rotation of the file's axes relative to the drawing")
+    y_up: bool = True
+    scale: float = 1.0
+
+
+class HazardScenario(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    release_time_s: float = Field(
+        0.0, description="Start of this hazard after the initiating event (t = 0), e.g. an ignition delay. Detection, "
+                         "alarm and people's clocks run from t = 0; footprint times are added to this value")
+    weather: str = Field("", description="Weather / stability label, e.g. 'F2' or 'D5' (label only)")
+    wind_from_deg: Optional[float] = Field(None, description="Wind direction (from), degrees – label only")
+    wind_label: str = ""
+    drawing_north_deg: float = Field(0.0, description="Direction of north on the drawing, degrees clockwise from "
+                                                      "page-up (used only to say whether a muster point is up- or "
+                                                      "downwind)")
+    time_dependent: bool = Field(True, description="False: every footprint applies from the release (worst-case envelope)")
+    destination_rule: Literal["any_time", "on_arrival"] = Field(
+        "any_time", description="any_time: a muster point impaired at any time in the data is not used; "
+                                "on_arrival: it may be used if people arrive before it is impaired")
+    footprints: list[HazardFootprint] = Field(default_factory=list)
+    limits: list[ImpairmentLimit] = Field(default_factory=list)
+    mapping: CoordinateMapping = Field(default_factory=CoordinateMapping)
+    import_log: list[dict] = Field(default_factory=list)
+    source_files: list[str] = Field(default_factory=list)
+    created_at: str = ""
+    updated_at: str = ""

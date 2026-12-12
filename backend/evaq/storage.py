@@ -4,7 +4,7 @@ Layout::
 
     <data>/projects/<pid>/project.json
     <data>/projects/<pid>/audit.jsonl
-    <data>/projects/<pid>/drawings/<did>/{drawing.json, source.pdf, model.json, analysis.json}
+    <data>/projects/<pid>/drawings/<did>/{drawing.json, source.pdf, model.json, analysis.json, scenarios.json}
     <data>/projects/<pid>/runs/<rid>.json
     <data>/projects/<pid>/comparisons/<cid>.json  (+ <cid>.png overlay)
 """
@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from .models import Drawing, DrawingModel, Project
+from .models import Drawing, DrawingModel, HazardScenario, Project
 
 _lock = threading.RLock()
 
@@ -140,6 +140,36 @@ class Store:
             return self._read(self._d(pid, did) / "analysis.json")
         except KeyError:
             return {}
+
+    # -- hazard scenarios (kept apart from the drawing model: editing one does not change the model) ----------
+    def list_scenarios(self, pid: str, did: str) -> list[HazardScenario]:
+        try:
+            return [HazardScenario(**x) for x in self._read(self._d(pid, did) / "scenarios.json")]
+        except KeyError:
+            return []
+
+    def get_scenario(self, pid: str, did: str, sid: str) -> HazardScenario:
+        for sc in self.list_scenarios(pid, did):
+            if sc.id == sid:
+                return sc
+        raise KeyError(sid)
+
+    def save_scenario(self, pid: str, did: str, sc: HazardScenario) -> HazardScenario:
+        with _lock:
+            lst = [x for x in self.list_scenarios(pid, did) if x.id != sc.id]
+            sc.updated_at = now()
+            if not sc.created_at:
+                sc.created_at = sc.updated_at
+            lst.append(sc)
+            self._write(self._d(pid, did) / "scenarios.json", [x.model_dump() for x in lst])
+        return sc
+
+    def delete_scenario(self, pid: str, did: str, sid: str) -> None:
+        with _lock:
+            lst = self.list_scenarios(pid, did)
+            if not any(x.id == sid for x in lst):
+                raise KeyError(sid)
+            self._write(self._d(pid, did) / "scenarios.json", [x.model_dump() for x in lst if x.id != sid])
 
     # -- runs ------------------------------------------------------------------
     def save_run(self, pid: str, run: dict) -> dict:

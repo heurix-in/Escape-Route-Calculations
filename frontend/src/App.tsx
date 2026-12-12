@@ -12,6 +12,7 @@ import Interpreter from "./pages/Interpreter";
 import Locations from "./pages/Locations";
 import Projects from "./pages/Projects";
 import Reports from "./pages/Reports";
+import Scenarios from "./pages/Scenarios";
 import Revisions from "./pages/Revisions";
 import SettingsPage from "./pages/SettingsPage";
 import Simulation from "./pages/Simulation";
@@ -46,6 +47,7 @@ export default function App() {
         <Route path="/destinations" element={<Destinations />} />
         <Route path="/calculations" element={<Calculations />} />
         <Route path="/simulation" element={<Simulation />} />
+        <Route path="/scenarios" element={<Scenarios />} />
         <Route path="/revisions" element={<Revisions />} />
         <Route path="/heatmap" element={<HeatmapPage />} />
         <Route path="/reports" element={<Reports />} />

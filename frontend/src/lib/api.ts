@@ -1,4 +1,4 @@
-import type { BulkRequest, CalcRun, Verification, Drawing, DrawingModel, Heatmap, Project, ProjectInfo, RouteResult, RunListItem, Settings } from "./types";
+import type { HazardScenario, BulkRequest, CalcRun, Verification, Drawing, DrawingModel, Heatmap, Project, ProjectInfo, RouteResult, RunListItem, Settings } from "./types";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code?: string) { super(message); }
@@ -75,6 +75,19 @@ export const api = {
   runs: (pid: string, drawing_id?: string, kind?: string) =>
     req<RunListItem[]>("GET", `${P(pid)}/runs?${drawing_id ? `drawing_id=${drawing_id}&` : ""}${kind ? `kind=${kind}` : ""}`),
   run: (pid: string, rid: string) => req<any>("GET", `${P(pid)}/runs/${rid}`),
+
+  scenarios: (pid: string, did: string) => req<HazardScenario[]>("GET", `${D(pid, did)}/scenarios`),
+  createScenario: (pid: string, did: string, body: Partial<HazardScenario>) => req<HazardScenario>("POST", `${D(pid, did)}/scenarios`, body),
+  saveScenario: (pid: string, did: string, sid: string, body: Partial<HazardScenario>) => req<HazardScenario>("PUT", `${D(pid, did)}/scenarios/${sid}`, body),
+  deleteScenario: (pid: string, did: string, sid: string) => req("DELETE", `${D(pid, did)}/scenarios/${sid}`),
+  importHazard: (pid: string, did: string, sid: string, file: File, options: any, replace: boolean) => {
+    const f = new FormData();
+    f.append("file", file); f.append("options", JSON.stringify(options)); f.append("replace", String(replace));
+    return req<{ scenario: HazardScenario; imported: number; log: any[] }>("POST", `${D(pid, did)}/scenarios/${sid}/import`, f, true);
+  },
+  scenarioZones: (pid: string, did: string, sid: string) => req<any>("GET", `${D(pid, did)}/scenarios/${sid}/zones`),
+  assessScenario: (pid: string, did: string, sid: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/scenarios/${sid}/assess`, body),
+  uncertainty: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/uncertainty`, body),
 
   compare: (pid: string, base_id: string, revised_id: string) => req<any>("POST", `${P(pid)}/compare`, { base_id, revised_id }),
   comparisons: (pid: string) => req<any[]>("GET", `${P(pid)}/comparisons`),

@@ -218,6 +218,41 @@ def build_xlsx(ctx: dict) -> bytes:
                {12: 80})
     _sheet(wb, "Assumptions", ["Assumption"], [[a] for a in run["assumptions"]] + [["WARNING: " + w] for w in run["warnings"]]
            + ([["SIMULATION WARNING: " + w] for w in sim["warnings"]] if sim else []), {1: 120})
+    for k, sr in enumerate(ctx.get("scenario_runs") or [], 1):
+        sc = sr["scenario"]
+        title = f"Scenario {k}"
+        rows = [[sc["name"], sr["id"], r["name"], r["personnel"], r.get("normal_time_s"), r.get("scenario_time_s"),
+                 r.get("increase_s"), r["scenario_status"], r.get("scenario_destination") or r.get("reason"),
+                 *(((r.get("rset") or {}).get(x)) for x in ("detection_s", "alarm_s", "pre_movement_s",
+                                                             "other_allowances_s", "start_delay_s", "travel_s",
+                                                             "route_delays_s", "congestion_s", "rset_s")),
+                 r.get("aset_s"), r.get("margin_s"), r.get("margin_along_route_s"), r["aset_status"],
+                 "; ".join(r.get("flags") or [])] for r in sr["locations"]]
+        _sheet(wb, title, ["Scenario", "Scenario run", "Location", "Persons", "Normal (s)", "Scenario (s)",
+                           "Increase (s)", "Status", "Destination / reason", "Detection (s)", "Alarm (s)",
+                           "Pre-movement (s)", "Other allowances (s)", "Start delay (s)", "Travel (s)",
+                           "Route delays (s)", "Congestion (s)", "RSET (s)", "ASET (s)", "Margin (s)",
+                           "Margin along route (s)", "ASET/RSET status", "Flags"], rows, {1: 24, 3: 24, 9: 30})
+        _sheet(wb, f"{title} Muster", ["Destination", "Impaired at (s)", "Usable", "Wind", "Persons normal",
+                                       "Persons scenario", "Capacity", "Reason"],
+               [[dd["name"], dd.get("impaired_s"), "yes" if dd["usable"] else "no", dd.get("wind"),
+                 dd["persons_normal"], dd["persons_scenario"], dd.get("capacity"), dd.get("reason")]
+                for dd in sr["destinations"]], {1: 24, 8: 40})
+    unc = ctx.get("uncertainty")
+    if unc:
+        _sheet(wb, "Uncertainty", ["Location", "Persons", "Deterministic (s)", "Mean (s)", "P50 (s)", "P90 (s)",
+                                   "P95 (s)", "No viable route (%)"],
+               [[r["name"], r["personnel"], r.get("deterministic_s"), r.get("mean_s"), r.get("p50"), r.get("p90"),
+                 r.get("p95"), r.get("no_viable_route_pct")] for r in unc["individual"]]
+               + [["Clearance (crowd simulation)", None, unc["clearance"].get("deterministic_s"),
+                   unc["clearance"].get("mean_s"), unc["clearance"].get("p50"), unc["clearance"].get("p90"),
+                   unc["clearance"].get("p95"), None]], {1: 30})
+        if unc.get("sensitivity"):
+            _sheet(wb, "Sensitivity", ["Input", "Change (± %)", "Max individual low (s)", "Max individual high (s)",
+                                       "Clearance low (s)", "Clearance high (s)", "Clearance swing (s)"],
+                   [[r["input"], r["change_pct"], r.get("low_max_individual_s"), r.get("high_max_individual_s"),
+                     r.get("low_clearance_s"), r.get("high_clearance_s"), r.get("clearance_swing_s")]
+                    for r in unc["sensitivity"]], {1: 26})
     _sheet(wb, "Audit Trail", ["Time (UTC)", "Action", "Detail"], [[a["at"], a["action"], a.get("detail", "")] for a in ctx.get("audit", [])], {3: 100})
     buf = io.BytesIO()
     wb.save(buf)

@@ -445,6 +445,86 @@ def build_pdf(ctx: dict) -> bytes:
         S.append(_table(rows, [28 * mm, 16 * mm, 16 * mm, 16 * mm, 16 * mm, 13 * mm, 12 * mm, 63 * mm]))
     else:
         S.append(Paragraph("Not applicable.", BODY))
+    for sr in ctx.get("scenario_runs") or []:
+        H(f"Hazard Scenario – {sr['scenario']['name']}")
+        sc, ss_ = sr["scenario"], sr["summary"]
+        if sr.get("provisional"):
+            S.append(Paragraph("<font color='#DC3545'><b>PROVISIONAL</b> – based on unverified geometry or a drawing "
+                               "that has not been checked.</font>", BODY))
+        S.append(_kv([
+            ("Scenario run / record hash", f"{sr['id']} / {sr.get('content_hash') or '–'}"),
+            ("Release time / weather / wind", f"{sc['release_time_s']:g} s / {sc.get('weather') or '–'} / "
+             + (f"from {sc['wind_from_deg']:g}°" if sc.get("wind_from_deg") is not None else "–")
+             + (f" {sc['wind_label']}" if sc.get("wind_label") else "")),
+            ("Time-dependent", "yes" if sc["time_dependent"] else "no – worst-case envelope from the release"),
+            ("Source files", ", ".join(sc.get("source_files") or []) or "–"),
+            ("Impairment limits (user inputs)", "; ".join(
+                f"{b['hazard_type']}: {b['note']}" for b in sr["hazard"]["basis"]) or "none entered"),
+            ("Result", f"{ss_['unaffected']} unaffected, {ss_['rerouted']} rerouted, {ss_['no_viable_route']} without "
+                       f"a viable route; {ss_['below_margin']} below the ASET/RSET margin"),
+            ("Clearance with congestion", f"{ss_['clearance_time_s']} s" if ss_.get("clearance_time_s") is not None
+             else "not given"),
+        ]))
+        rows = [["Location", "Persons", "Normal (s)", "Scenario (s)", "Incr. (s)", "Status", "Destination"]]
+        for r in sr["locations"]:
+            rows.append([Paragraph(r["name"], CELL), r["personnel"], _f(r.get("normal_time_s")),
+                         _f(r.get("scenario_time_s")), _f(r.get("increase_s")), r["scenario_status"],
+                         Paragraph(r.get("scenario_destination") or (r.get("reason") or "–"), CELL)])
+        S += [Spacer(1, 3), _table(rows, [34 * mm, 14 * mm, 18 * mm, 18 * mm, 14 * mm, 28 * mm, 54 * mm])]
+        rows = [["Location", "Detect.", "Alarm", "Pre-mov.", "Travel", "Delays", "Congest.", "RSET", "ASET", "Margin",
+                 "Status"]]
+        for r in sr["locations"]:
+            b = r.get("rset") or {}
+            rows.append([Paragraph(r["name"], CELL), _f(b.get("detection_s")), _f(b.get("alarm_s")),
+                         _f((b.get("pre_movement_s") or 0) + (b.get("other_allowances_s") or 0) + (b.get("start_delay_s") or 0))
+                         if b else "–",
+                         _f(b.get("travel_s")), _f(b.get("route_delays_s")), _f(b.get("congestion_s")),
+                         _f(b.get("rset_s")), _f(r.get("aset_s")) if r.get("aset_s") is not None else "not reached",
+                         _f(r.get("margin_s")), r["aset_status"]])
+        S += [Spacer(1, 3), Paragraph("ASET / RSET (seconds from the start of the event)", H2),
+              _table(rows, [30 * mm, 12 * mm, 12 * mm, 14 * mm, 13 * mm, 13 * mm, 14 * mm, 13 * mm, 18 * mm, 13 * mm,
+                            28 * mm])]
+        rows = [["Destination", "Impaired at (s)", "Usable", "Wind", "Persons N/S", "Capacity"]]
+        for dd in sr["destinations"]:
+            rows.append([dd["name"], _f(dd.get("impaired_s")) if dd.get("impaired_s") is not None else "not reached",
+                         "yes" if dd["usable"] else "NO", dd.get("wind") or "–",
+                         f"{dd['persons_normal']} / {dd['persons_scenario']}", dd.get("capacity") or "–"])
+        S += [Spacer(1, 3), _table(rows, [45 * mm, 25 * mm, 15 * mm, 22 * mm, 40 * mm, 20 * mm])]
+        for w in sr.get("warnings", [])[:12]:
+            S.append(Paragraph("• " + w, SMALL))
+        for a in sr.get("assumptions", []):
+            S.append(Paragraph("– " + a, SMALL))
+    unc = ctx.get("uncertainty")
+    if unc:
+        H("Uncertainty and Sensitivity")
+        inp = unc["inputs"]
+        cl = unc["clearance"]
+        S.append(_kv([
+            ("Uncertainty run / record hash", f"{unc['id']} / {unc.get('content_hash') or '–'}"),
+            ("Runs / crowd simulations / seed", f"{inp['iterations']} / {inp['clearance_iterations']} / {inp['seed']}"),
+            ("Scenario", (unc.get("scenario") or {}).get("name") or "normal conditions"),
+            ("Walking-speed factor", inp["speed_factor"]),
+            ("Pre-movement", "; ".join(f"{x['category']}: {x['distribution']}" for x in inp["pre_movement"]) or "not sampled"),
+            ("Head count variation", f"± {inp['people_variation_pct']:g} %"),
+            ("Clearance P50 / P90 / P95", f"{cl.get('p50')} / {cl.get('p90')} / {cl.get('p95')} s "
+                                          f"(deterministic {cl.get('deterministic_s')} s)"),
+        ]))
+        rows = [["Location", "Deterministic (s)", "P50", "P90", "P95", "No route (%)"]]
+        for r in unc["individual"]:
+            rows.append([Paragraph(r["name"], CELL), _f(r.get("deterministic_s")), _f(r.get("p50")), _f(r.get("p90")),
+                         _f(r.get("p95")), _f(r.get("no_viable_route_pct"))])
+        S += [Spacer(1, 3), _table(rows, [50 * mm, 26 * mm, 20 * mm, 20 * mm, 20 * mm, 30 * mm])]
+        if unc.get("sensitivity"):
+            rows = [["Input (± %)", "Max ind. low/high", "Clearance low/high", "Swing (s)"]]
+            for r in unc["sensitivity"]:
+                rows.append([f"{r['input']} (± {r['change_pct']:g})",
+                             f"{_f(r.get('low_max_individual_s'))} / {_f(r.get('high_max_individual_s'))}",
+                             f"{_f(r.get('low_clearance_s'))} / {_f(r.get('high_clearance_s'))}",
+                             _f(r.get("clearance_swing_s"))])
+            S += [Spacer(1, 3), Paragraph("One-at-a-time sensitivity", H2),
+                  _table(rows, [50 * mm, 45 * mm, 45 * mm, 25 * mm])]
+        for w in unc.get("warnings", [])[:8]:
+            S.append(Paragraph("• " + w, SMALL))
     H("Engineering Observations")
     obs = []
     if sm["max_time_s"] is not None:

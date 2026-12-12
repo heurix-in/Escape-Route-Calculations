@@ -20,7 +20,8 @@ from .engine.network import Overrides
 from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
 from . import verification
-from .models import Calibration, Destination, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
+from .models import (Calibration, CoordinateMapping, Destination, Drawing, DrawingModel, HazardScenario, ImpairmentLimit,
+                     Location, Project, ProjectInfo, Settings)
 from .pdf import ingest
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
 from .storage import Store, new_id, now, verify_run
@@ -885,6 +886,195 @@ def run_simulation(pid: str, did: str, req: CalcRequest):
     return res
 
 
+# ---------------------------------------------------------------------------
+# Phase 4: hazard scenarios, ASET/RSET and uncertainty
+# ---------------------------------------------------------------------------
+class ScenarioInfo(BaseModel):
+    name: str = "Scenario"
+    description: str = ""
+    release_time_s: float = 0.0
+    weather: str = ""
+    wind_from_deg: Optional[float] = None
+    wind_label: str = ""
+    drawing_north_deg: float = 0.0
+    time_dependent: bool = True
+    destination_rule: Literal["any_time", "on_arrival"] = "any_time"
+    limits: Optional[list[ImpairmentLimit]] = None
+    mapping: Optional[CoordinateMapping] = None
+
+
+def _scenario(pid, did, sid) -> HazardScenario:
+    _404(store.get_drawing, pid, did)
+    return _404(store.get_scenario, pid, did, sid)
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios")
+def list_scenarios(pid: str, did: str):
+    _404(store.get_drawing, pid, did)
+    return store.list_scenarios(pid, did)
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios")
+def create_scenario(pid: str, did: str, info: ScenarioInfo):
+    _404(store.get_drawing, pid, did)
+    data = info.model_dump(exclude_none=True)
+    sc = HazardScenario(id=new_id("hs"), **data)
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.create", f"Scenario '{sc.name}'", drawing_id=did, scenario_id=sc.id)
+    return sc
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def get_scenario(pid: str, did: str, sid: str):
+    return _scenario(pid, did, sid)
+
+
+@app.put("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def update_scenario(pid: str, did: str, sid: str, info: ScenarioInfo):
+    sc = _scenario(pid, did, sid)
+    upd = sc.model_copy(update=info.model_dump(exclude_unset=True, exclude_none=True))
+    upd = HazardScenario.model_validate(upd.model_dump())
+    store.save_scenario(pid, did, upd)
+    store.audit(pid, "scenario.update", f"Scenario '{upd.name}' settings changed", drawing_id=did, scenario_id=sid)
+    return upd
+
+
+@app.delete("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def delete_scenario(pid: str, did: str, sid: str):
+    sc = _scenario(pid, did, sid)
+    store.delete_scenario(pid, did, sid)
+    store.audit(pid, "scenario.delete", f"Scenario '{sc.name}'", drawing_id=did, scenario_id=sid)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/import")
+async def import_scenario_file(pid: str, did: str, sid: str, file: UploadFile = File(...),
+                               options: str = Form("{}"), replace: bool = Form(False)):
+    import json as _json
+
+    from .hazard_import import ImportError_, ImportOptions, import_file
+
+    sc = _scenario(pid, did, sid)
+    data = await file.read()
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "File too large")
+    try:
+        opts = ImportOptions.model_validate(_json.loads(options or "{}"))
+        fps, log = import_file(file.filename or "upload", data, opts)
+    except (ImportError_, ValueError) as e:
+        raise HTTPException(422, str(e))
+    if replace:
+        sc.footprints = []
+        sc.source_files = []
+    sc.footprints += fps
+    sc.source_files.append(file.filename or "upload")
+    sc.import_log.append(dict(at=now(), file=file.filename, footprints=len(fps), messages=log))
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.import", f"Scenario '{sc.name}': {len(fps)} footprint(s) from {file.filename}",
+                drawing_id=did, scenario_id=sid)
+    return dict(scenario=sc, imported=len(fps), log=log)
+
+
+class TwoPointReq(BaseModel):
+    file_points: list[list[float]] = Field(..., min_length=2, max_length=2)
+    page_points: list[list[float]] = Field(..., min_length=2, max_length=2)
+    y_up: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/mapping/two-point")
+def scenario_two_point(pid: str, did: str, sid: str, req: TwoPointReq):
+    from .engine.hazard import solve_two_point
+
+    sc = _scenario(pid, did, sid)
+    d = store.get_drawing(pid, did)
+    mpu = calib.require_confirmed(d.calibration)
+    try:
+        sc.mapping = solve_two_point(req.file_points, req.page_points, mpu, req.y_up)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.mapping", f"Scenario '{sc.name}': two-point mapping, rotation "
+                f"{sc.mapping.rotation_deg:.2f}°, scale {sc.mapping.scale:.4f}", drawing_id=did, scenario_id=sid)
+    return sc
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/zones")
+def scenario_zones(pid: str, did: str, sid: str):
+    from .engine.hazard import HazardField
+
+    sc = _scenario(pid, did, sid)
+    d = store.get_drawing(pid, did)
+    mpu = calib.require_confirmed(d.calibration)
+    m = store.get_model(pid, did)
+    levels = {n.level for n in m.nodes} | {l.level for l in m.locations}
+    return HazardField(sc, mpu, levels).summary()
+
+
+def _gate_record(rec: dict, d, m, rows_key: str) -> None:
+    g = verification.gate(d, m)
+    rec["drawing_check"] = g
+    prov = any("provisional" in (r.get("flags") or []) for r in rec.get(rows_key) or [])
+    if g["required"] and not g["verified"]:
+        prov = True
+        rec.setdefault("warnings", []).insert(0, f"PROVISIONAL – the drawing check has not been completed for model "
+                                                 f"version {g['model_version']}.")
+        for r in rec.get(rows_key) or []:
+            for f in ("provisional", "drawing_not_checked"):
+                if f not in r.setdefault("flags", []):
+                    r["flags"].append(f)
+    elif prov:
+        rec.setdefault("warnings", []).insert(0, "PROVISIONAL – some routes rely on unverified geometry; not a final "
+                                                 "engineering result.")
+    rec["provisional"] = prov
+    if "summary" in rec:
+        rec["summary"]["provisional"] = prov
+
+
+class ScenarioRunReq(CalcRequest):
+    include_congestion: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/assess")
+def assess_scenario(pid: str, did: str, sid: str, req: ScenarioRunReq):
+    from .engine.scenario import assess
+
+    sc = _scenario(pid, did, sid)
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    run = assess(m, d.calibration, s, sc, _ov(req), req.include_congestion, ref)
+    _gate_record(run, d, m, "locations")
+    run.update(kind="scenario", label=req.label or f"Scenario: {sc.name}", model_snapshot=m.model_dump())
+    if req.save:
+        store.save_run(pid, run)
+        sm = run["summary"]
+        store.audit(pid, "scenario.assess", f"Rev {d.revision_label}, scenario '{sc.name}': {sm['unaffected']} "
+                    f"unaffected, {sm['rerouted']} rerouted, {sm['no_viable_route']} without a viable route",
+                    drawing_id=did, run_id=run["id"], scenario_id=sid)
+    return run
+
+
+class UncertaintyReq(CalcRequest):
+    scenario_id: Optional[str] = None
+    include_sensitivity: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/uncertainty")
+def run_uncertainty(pid: str, did: str, req: UncertaintyReq):
+    from .engine.uncertainty import run as run_unc
+
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    sc = _scenario(pid, did, req.scenario_id) if req.scenario_id else None
+    rec = run_unc(m, d.calibration, s, sc, _ov(req), ref, req.include_sensitivity)
+    _gate_record(rec, d, m, "individual")
+    rec.update(kind="uncertainty", label=req.label or ("Uncertainty" + (f" – {sc.name}" if sc else "")),
+               model_snapshot=m.model_dump())
+    if req.save:
+        store.save_run(pid, rec)
+        c = rec["clearance"]
+        store.audit(pid, "uncertainty.run", f"Rev {d.revision_label}: {rec['inputs']['iterations']} runs, clearance "
+                    f"P90 {c.get('p90')} s", drawing_id=did, run_id=rec["id"])
+    return rec
+
+
 @app.get("/api/projects/{pid}/runs")
 def list_runs(pid: str, drawing_id: Optional[str] = None, kind: Optional[str] = None):
     _404(store.get_project, pid)
@@ -1063,6 +1253,29 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
             if c["revised"]["id"] == did or c["base"]["id"] == did:
                 cmp = store.get_comparison(pid, c["id"])
                 break
+    # Phase 4: latest scenario assessment per scenario and latest uncertainty run, only when made from the
+    # same drawing and the same model version as the calculation run.
+    scenario_runs, seen = [], set()
+    for meta in store.list_runs(pid, did, "scenario"):
+        rec = store.get_run(pid, meta["id"])
+        sid = (rec.get("scenario") or {}).get("id")
+        if sid in seen:
+            continue
+        seen.add(sid)
+        if rec.get("model_hash") != run["model_hash"]:
+            notes.append(f"Scenario run {rec['id']} was made from a different model version and is not included.")
+            continue
+        _check_record(rec, "Scenario run")
+        scenario_runs.append(rec)
+    unc = None
+    for meta in store.list_runs(pid, did, "uncertainty"):
+        rec = store.get_run(pid, meta["id"])
+        if rec.get("model_hash") != run["model_hash"]:
+            notes.append(f"Uncertainty run {rec['id']} was made from a different model version and is not included.")
+            break
+        _check_record(rec, "Uncertainty run")
+        unc = rec
+        break
     hm = None
     try:
         hm = heatmap(m, Calibration.model_validate(run["calibration"]), Settings.model_validate(run["settings"]))
@@ -1079,9 +1292,11 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
         run_id=run["id"], run_content_hash=run.get("content_hash"), model_hash=run["model_hash"],
         simulation_id=sim["id"] if sim else None, simulation_content_hash=sim.get("content_hash") if sim else None,
         model_snapshot="stored with run" if run.get("model_snapshot") is not None else "live model (hash verified)",
+        scenario_run_ids=[r["id"] for r in scenario_runs], uncertainty_run_id=unc["id"] if unc else None,
         notes=notes,
     )
     return dict(project=p, drawing=d, model=m, run=run, simulation=sim, comparison=cmp, heatmap=hm,
+                scenario_runs=scenario_runs, uncertainty=unc,
                 pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60), report_basis=basis,
                 comparison_png=str(store.comparison_png(pid, cmp["id"])) if cmp else None,
                 comparison_base_pdf=store.pdf_path(pid, cbase.id) if cbase else None,
