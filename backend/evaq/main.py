@@ -11,7 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import ENGINE_NAME, ENGINE_VERSION, calibration as calib
 from .demo import MPU as DEMO_MPU, demo_model, draw_plant
@@ -19,7 +19,7 @@ from .engine.congestion import simulate
 from .engine.network import Overrides
 from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
-from .models import Calibration, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
+from .models import Calibration, Destination, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
 from .pdf import ingest
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
 from .storage import Store, new_id, now, verify_run
@@ -514,6 +514,103 @@ def interpret_features(pid: str, did: str):
     res["ocr_available"] = ingest.ocr_available()
     doc.close()
     return res
+
+
+class AutoReq(BaseModel):
+    apply: bool = True
+    replace_previous: bool = True
+    dpi: float = 150
+    level: str = "L0"
+    connect: bool = Field(True, description="Join start / muster points to the network with access legs")
+
+
+DRAWING_SOURCES = {"detected_arrow", "detected_road", "generated_access"}
+
+
+def _texts_for(pid, did, d, page):
+    try:
+        texts = store.get_analysis(pid, did).get("texts") or []
+    except Exception:
+        texts = []
+    if not texts:
+        texts = ingest.extract_page(page)["texts"]
+    return texts
+
+
+def _mpu_for_reading(d: Drawing) -> float:
+    if d.calibration.status in ("confirmed", "suggested") and d.calibration.metres_per_unit:
+        return d.calibration.metres_per_unit
+    raise HTTPException(409, "Set or confirm the drawing scale first – road widths, clearances and joins are judged in metres.")
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/auto")
+def interpret_auto(pid: str, did: str, req: AutoReq):
+    """One pass from plot plan to a reviewable proposal: routes or roads, obstacles, suggested start
+    and muster points, access legs and a scale cross-check. Everything is added as PROPOSED."""
+    from .models import Destination, Zone  # noqa: F401
+    from .vision import plotplan
+
+    d, doc, page = _page(pid, did)
+    mpu = _mpu_for_reading(d)
+    texts = _texts_for(pid, did, d, page)
+    is_raster = d.pages[d.page_index].is_raster
+    res = plotplan.read_plot_plan(page, texts, mpu, is_raster, dpi=req.dpi,
+                                  candidates=[c if isinstance(c, dict) else c.model_dump() for c in d.calibration_candidates],
+                                  confirmed_mpu=d.calibration.metres_per_unit if d.calibration.status == "confirmed" else None)
+    doc.close()
+    for n in res["nodes"]:
+        n["level"] = req.level
+    merged = connect = None
+    if req.apply:
+        m = store.get_model(pid, did)
+        token = f"{new_id()[:4]}"
+        if req.replace_previous:
+            m.zones = [z for z in m.zones if not (z.source.startswith("detected_") and z.status == "proposed")]
+            m.locations = [x for x in m.locations if not (x.source == "drawing" and x.status == "proposed")]
+            m.destinations = [x for x in m.destinations if not (x.source == "drawing" and x.status == "proposed")]
+        merged = merge_detected(m, res, token=token, level=req.level,
+                                replace_sources=DRAWING_SOURCES if req.replace_previous else None)
+        for i, l in enumerate(res["locations"]):
+            m.locations.append(Location(id=f"{token}L{i + 1}", name=l["name"][:60] or f"Suggested start {i + 1}", x=l["x"],
+                                        y=l["y"], level=req.level, status="proposed", source="drawing",
+                                        confidence=l["confidence"], reason=l["reason"]))
+        for i, t in enumerate(res["destinations"]):
+            m.destinations.append(Destination(id=f"{token}D{i + 1}", name=t["name"][:60] or f"Suggested muster {i + 1}",
+                                              x=t["x"], y=t["y"], level=req.level, status="proposed", source="drawing",
+                                              confidence=t["confidence"], reason=t["reason"]))
+        if req.connect:
+            connect = plotplan.connect_points(m, mpu, token=token + "x", level=req.level)
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        d.verified_model_version = None
+        store.save_drawing(d)
+        store.audit(pid, "interpret.auto", f"{res['summary']} – added as PROPOSED", drawing_id=did)
+    res["summary"]["access_legs"] = connect["legs"] if connect else 0
+    return dict(summary=res["summary"], scale=res["scale"], areas=res["areas"], merged=merged, connect=connect,
+                locations=res["locations"], destinations=res["destinations"], version=d.model_version)
+
+
+class ConnectReq(BaseModel):
+    level: str = "L0"
+    which: Literal["all", "locations", "destinations"] = "all"
+    max_leg_m: float = 300.0
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/connect")
+def interpret_connect(pid: str, did: str, req: ConnectReq):
+    """(Re)build the access legs from start and muster points to the nearest one or two routes."""
+    from .vision import plotplan
+
+    d = _404(store.get_drawing, pid, did)
+    mpu = _mpu_for_reading(d)
+    m = store.get_model(pid, did)
+    res = plotplan.connect_points(m, mpu, token=f"{new_id()[:4]}x", level=req.level, which=req.which, max_leg_m=req.max_leg_m)
+    store.save_model(pid, did, m)
+    d.model_version += 1
+    d.verified_model_version = None
+    store.save_drawing(d)
+    store.audit(pid, "interpret.connect", f"{res['legs']} access legs – PROPOSED", drawing_id=did)
+    return dict(result=res, version=d.model_version)
 
 
 class PreprocessReq(BaseModel):

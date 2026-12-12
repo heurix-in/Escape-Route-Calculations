@@ -76,7 +76,7 @@ def simulate(model: DrawingModel, calibration: Calibration, settings: Settings,
     provisional_locs: list[str] = []
     planned_dest: dict[str, int] = defaultdict(int)
     arcs: dict[tuple, dict] = {}
-    for order, loc in enumerate(model.locations):
+    for order, loc in enumerate([l for l in model.locations if l.status == "confirmed"]):
         r = route_location(net, loc, model, settings, ov, with_alternatives=False, keep_path=True)
         start = loc.start_delay_s + pre + order * cs.stagger_interval_s
         free = r.get("total_time_s")

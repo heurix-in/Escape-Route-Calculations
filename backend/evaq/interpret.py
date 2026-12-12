@@ -89,6 +89,7 @@ def merge_detected(model: DrawingModel, det: dict, token: str, level: str = "L0"
         added_e += 1
     for z in det.get("zones", []):
         model.zones.append(Zone(id=f"{token}{z['id']}", kind=z["kind"], points=z["points"], level=z.get("level", level),
-                                label=z.get("label", ""), source=z.get("source", "generated"), confidence=z.get("confidence", 0.5)))
+                                label=z.get("label", ""), source=z.get("source", "generated"), confidence=z.get("confidence", 0.5),
+                                status=z.get("status", "proposed"), needs_review=bool(z.get("needs_review", True))))
         added_z += 1
     return dict(nodes=added_n, edges=added_e, zones=added_z)

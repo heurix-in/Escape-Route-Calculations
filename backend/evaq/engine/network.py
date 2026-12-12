@@ -132,8 +132,12 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
     # Obstacle / restricted geometry for access-leg validation
     blocking: dict[str, list] = {}
     walkable: dict[str, list] = {}
+    unconfirmed_obstacles = 0
     for z in model.zones:
-        if len(z.points) < 3:
+        if len(z.points) < 3 or z.status == "rejected":
+            continue
+        if z.status == "proposed" and z.kind in ("obstacle", "restricted") and not settings.include_proposed:
+            unconfirmed_obstacles += 1  # read from the drawing, not yet confirmed: not used for verified results
             continue
         try:
             poly = Polygon(z.points).buffer(0)
@@ -268,9 +272,19 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         attachments[pid] = Attachment(pid, kind, None, problem=problem, outside_walkable=outside)
 
     for loc in model.locations:
+        if loc.status != "confirmed":
+            continue  # suggested start point: not used until the engineer confirms it
         attach(loc.id, loc.x, loc.y, loc.level, "location", loc.attach_edge)
     for dst in model.destinations:
+        if dst.status != "confirmed":
+            continue
         attach(dst.id, dst.x, dst.y, dst.level, "destination", dst.attach_edge)
+    if unconfirmed_obstacles:
+        warnings.append(f"{unconfirmed_obstacles} obstacle/restricted outline(s) read from the drawing are not confirmed "
+                        "and were not used – confirm them on the drawing check screen")
+    n_sugg = sum(1 for p in list(model.locations) + list(model.destinations) if p.status == "proposed")
+    if n_sugg:
+        warnings.append(f"{n_sugg} suggested start/muster point(s) are not confirmed and were not used")
 
     diagnostics = _gap_diagnostics(model, nodes, eligible, edge_lines, mpu, settings, snap_units)
     for g in diagnostics["possible_gaps"][:20]:
@@ -307,7 +321,9 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         used.add(e.id)
         la, lb = nodes[e.a].level, nodes[e.b].level
         rise_total = e.rise_m if e.rise_m is not None else elev.get(lb, 0.0) - elev.get(la, 0.0)
-        stops = [(0.0, e.a)] + sorted(splits.get(e.id, [])) + [(total_units, e.b)]
+        # attachment positions are clamped into the segment: a projection a hair beyond an end (float
+        # round-off) would otherwise give a slightly negative piece length and break the shortest-path search
+        stops = [(0.0, e.a)] + sorted((min(max(s_, 0.0), total_units), v_) for s_, v_ in splits.get(e.id, [])) + [(total_units, e.b)]
         # collapse stops at identical positions into virtual nodes that link to the real node
         for i in range(len(stops) - 1):
             (s0, u), (s1, v) = stops[i], stops[i + 1]
@@ -317,12 +333,12 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                     pos[vn] = (p.x, p.y)
                     level_of[vn] = la if la == lb else (la if s < total_units / 2 else lb)
                     G.add_node(vn, kind="virtual")
-            frac = (s1 - s0) / total_units
+            frac = max(0.0, s1 - s0) / total_units
             geom = _cut_polyline(pts, s0, s1) if s1 > s0 else [pos[u], pos[v]]
             base = dict(
                 edge_id=e.id,
                 kind=e.kind,
-                plan_len_m=(s1 - s0) * mpu,
+                plan_len_m=max(0.0, s1 - s0) * mpu,
                 length_override_m=(e.length_override_m * frac) if e.length_override_m else None,
                 width_m=e.width_m,
                 speed_factor=e.speed_factor,
@@ -424,7 +440,7 @@ def _gap_diagnostics(model, nodes, eligible, edge_lines, mpu, settings, snap_uni
             incident.setdefault(n, set()).add(e.id)
         adj.setdefault(e.a, set()).add(e.b)
         adj.setdefault(e.b, set()).add(e.a)
-    terminals = [(p.x, p.y, p.level) for p in list(model.locations) + list(model.destinations)]
+    terminals = [(p.x, p.y, p.level) for p in list(model.locations) + list(model.destinations) if p.status == "confirmed"]
     term_tol = 0.5 / mpu
     gaps = []
     for nid, deg in degree.items():

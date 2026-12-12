@@ -115,6 +115,12 @@ class Zone(BaseModel):
     label: str = ""
     source: str = "manual"
     confidence: float = 1.0
+    status: VerificationStatus = Field(
+        "confirmed",
+        description="Zones read from the drawing start as 'proposed': a proposed obstacle only blocks segments in "
+        "provisional calculations (unverified geometry allowed) until the engineer confirms it; 'rejected' is ignored.",
+    )
+    needs_review: bool = False
 
 
 class Location(BaseModel):
@@ -133,6 +139,14 @@ class Location(BaseModel):
         description="Engineer-confirmed route segment this location connects to. When set, only this segment is "
         "used for the access leg and the automatic connection check is skipped.",
     )
+    status: VerificationStatus = Field(
+        "confirmed",
+        description="Points suggested from the drawing start as 'proposed' and are not used in any calculation "
+        "until the engineer confirms them.",
+    )
+    source: str = "manual"
+    confidence: float = 1.0
+    reason: str = Field("", description="Why the point was suggested (drawing label, symbol, door marker...)")
 
 
 DestinationCategory = Literal[
@@ -158,6 +172,14 @@ class Destination(BaseModel):
     attach_edge: Optional[str] = Field(
         None, description="Engineer-confirmed route segment this destination connects to (skips automatic choice)."
     )
+    status: VerificationStatus = Field(
+        "confirmed",
+        description="Points suggested from the drawing start as 'proposed' and are not used in any calculation "
+        "until the engineer confirms them.",
+    )
+    source: str = "manual"
+    confidence: float = 1.0
+    reason: str = Field("", description="Why the point was suggested (drawing label, symbol, door marker...)")
 
 
 class DrawingModel(BaseModel):
@@ -378,5 +400,10 @@ class Drawing(BaseModel):
     calibration: Calibration = Field(default_factory=Calibration)
     calibration_candidates: list[dict] = Field(default_factory=list)
     model_version: int = 0
+    verified_model_version: Optional[int] = Field(
+        None, description="Model version an engineer marked as checked on the drawing check screen; "
+                          "any later change clears it and results are PROVISIONAL again")
+    verified_at: Optional[str] = None
+    verified_note: str = ""
     approved_at: Optional[str] = None
     notes: str = ""

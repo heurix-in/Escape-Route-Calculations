@@ -152,6 +152,11 @@ def measure(pdf: str, truth_path: str, mode: str = "auto", placement: str = "tru
         loc_match = {t["id"]: "T" + t["id"] for t in T["starts"]}
         steps.append(f"place {len(T['starts'])} start points and {len(T['musters'])} muster points by hand")
     c.put(f"/api/projects/{pid}/drawings/{did}/model", json=dict(model=model, version=version)).raise_for_status()
+    hand_placed = any(st.startswith("place ") for st in steps)
+    if have_auto and hand_placed:
+        c.post(f"/api/projects/{pid}/drawings/{did}/interpret/connect", json={}).raise_for_status()
+        steps.append("join start and muster points to the routes (one button)")
+    model = c.get(f"/api/projects/{pid}/drawings/{did}/model").json()["model"]
     # --- calculate (proposed geometry allowed: results are provisional)
     settings = c.get(f"/api/projects/{pid}/settings").json()
     settings["include_proposed"] = True

@@ -130,6 +130,21 @@ def detect_vector(page, min_len: float = 6.0) -> dict:
                 if n_items:
                     del lines[-n_items:]
                 rejected.append(dict(reason="green filled area – not a route symbol", rect=path["rect"]))
+    # symbol linework inside a marker box (the cross of a muster-point symbol) is part of the symbol,
+    # not a route: left in, its arms get extended onto the route as false diagonal joins
+    if markers:
+        def _in_box(pt, r, m=2.0):
+            return r[0] - m <= pt[0] <= r[2] + m and r[1] - m <= pt[1] <= r[3] + m
+
+        kept = []
+        for l in lines:
+            if any(all(_in_box(p, mk["rect"]) for p in l["coords"]) for mk in markers):
+                rejected.append(dict(reason="line inside a green marker symbol – part of the symbol, not a route",
+                                     rect=[min(p[0] for p in l["coords"]), min(p[1] for p in l["coords"]),
+                                           max(p[0] for p in l["coords"]), max(p[1] for p in l["coords"])]))
+                continue
+            kept.append(l)
+        lines = kept
     out = _finish(lines, arrows, rejected, texts, page, min_len, method="vector")
     diag = math.hypot(page.rect.width, page.rect.height)
     markers = [m for m in markers if not _near_legend((m["x"], m["y"]), texts, diag * 0.04)]

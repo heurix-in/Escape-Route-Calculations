@@ -514,7 +514,7 @@ def calculate(
     mpu = require_confirmed(calibration)
     ov = overrides or Overrides()
     net = build_network(model, mpu, settings, ov)
-    locs = [l for l in model.locations if not location_ids or l.id in location_ids]
+    locs = [l for l in model.locations if (not location_ids or l.id in location_ids) and l.status == "confirmed"]
     results = [route_location(net, l, model, settings, ov) for l in locs]
     nodes_by_id = {n.id: n for n in model.nodes}
     assumptions = build_assumptions(settings, calibration, net)
