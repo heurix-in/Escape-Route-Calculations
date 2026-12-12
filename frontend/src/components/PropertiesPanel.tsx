@@ -7,7 +7,7 @@ import { Badge, Button, Field, Input, NumInput, Select, Toggle } from "./ui";
 
 const EDGE_KINDS = ["walkway", "corridor", "platform", "road", "exit_route", "door_passage", "ramp", "stair", "ladder"];
 const NODE_TYPES = ["junction", "door", "gate", "exit", "stair_landing", "ladder_landing", "access"];
-const ZONE_KINDS = ["obstacle", "restricted", "walkable_confirmed", "walkable_proposed", "unclassified"];
+const ZONE_KINDS = ["obstacle", "restricted", "wall", "building", "walkable_confirmed", "walkable_proposed", "unclassified"];
 const AREA_CATS = ["process", "utility", "tank_farm", "building", "platform", "pipe_rack", "jetty", "other"];
 const DEST_CATS = ["primary_muster", "secondary_muster", "temporary_refuge", "safe_area", "assembly_area"];
 
@@ -103,7 +103,7 @@ export default function PropertiesPanel({ empty }: { empty?: ReactNode }) {
           <Field label="Level"><Select value={z.level} onChange={(v) => up((x) => { x.level = v; })} options={levels} /></Field>
         </div>
         <Field label="Label"><Input value={z.label} onChange={(ev) => up((x) => { x.label = ev.target.value; })} /></Field>
-        <p className="text-[11px] text-slate-500">{z.points.length} vertices · source {z.source}. Obstacle and restricted zones block access legs; walkable (confirmed) zones define verified walkable area.</p>
+        <p className="text-[11px] text-slate-500">{z.points.length} vertices · source {z.source}. Obstacle and restricted zones block access legs. Walls (open line) and building outlines (closed) block access legs except at door nodes on them. Walkable (confirmed) zones define verified walkable area.</p>
       </div>
     );
   }

@@ -7,9 +7,11 @@ Rules enforced here (and reported, never silently patched):
 * Rejected and closed segments are never used.
 * A segment that joins two different levels must be a stair, ladder or ramp –
   otherwise it is excluded (no invented floor connections).
-* Starting locations and destinations connect to the network only by a short
-  straight access leg on the same level, within the snap tolerance, that does
-  not cross an obstacle or restricted zone.
+* Starting locations and destinations connect to the network only by an
+  access leg on the same level whose walked length is within the snap
+  tolerance. The leg is straight when nothing is in the way; otherwise it walks
+  around obstacles, restricted zones, walls and building outlines (through
+  door gaps only) – see ``engine.access``. It never crosses a barrier.
 * Every route segment (not only access legs) is checked against obstacle and
   restricted zones on its level; a segment passing through one is excluded
   unless the engineer has confirmed it (``Edge.allow_zone_crossing``).
@@ -30,6 +32,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.prepared import prep
 
 from ..models import VERTICAL_KINDS, DrawingModel, Settings
+from .access import access_legs, build_barriers, path_length
 
 SINK = "__SINK__"
 ON_SEGMENT_M = 0.05  # a destination this close to a segment is drawn on it (no connection comparison)
@@ -55,6 +58,10 @@ class Attachment:
     confirmed: bool = False  # engineer-confirmed connection (attach_edge)
     # other segments within the snap tolerance: (alt graph node, edge id, distance m)
     alternatives: list[tuple[str, str, float]] = field(default_factory=list)
+    # walked access path (page units) from the point to the segment; straight unless a barrier is in the way
+    path: Optional[list] = None
+    straight_m: float = 0.0  # straight-line distance to the chosen connection point
+    alt_paths: list = field(default_factory=list)
 
 
 @dataclass
@@ -69,6 +76,7 @@ class Network:
     used_edges: set[str]
     proposed_edges: set[str]
     diagnostics: dict = field(default_factory=dict)
+    barriers: object = None  # engine.access.Barriers used for access legs
 
 
 def _polyline(model_nodes, e) -> list[tuple[float, float]]:
@@ -212,6 +220,8 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
 
     snap_units = settings.snap_tolerance_m / mpu
     eid_edge = {e.id: e for e in eligible}
+    barriers = build_barriers(model, mpu, settings, frozenset(ov.closed_nodes))
+    warnings.extend(barriers.warnings)
 
     def attach(pid: str, x: float, y: float, level: str, kind: str, attach_edge: Optional[str] = None):
         P = Point(x, y)
@@ -230,22 +240,22 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             if d <= snap_units:
                 cands.append((d, eid))
         cands.sort()
-        valid = []  # unblocked candidates: (d, eid, s, proj)
+        # walked access legs (straight when clear, around walls / obstacles otherwise)
+        legs = access_legs((x, y), {eid: edge_lines[eid][0] for _d, eid in cands[:8]}, barriers.get(level), snap_units)
+        valid = []  # reachable candidates: (walked, eid, s, proj, path, straight)
         for d, eid in cands[:8]:
-            ls, pts, _ = edge_lines[eid]
-            s = ls.project(P)
-            proj = ls.interpolate(s)
-            leg = LineString([(x, y), (proj.x, proj.y)]) if d > 1e-9 else None
-            if leg is not None and any(pz.intersects(leg) and not poly.touches(leg) for _z, pz, poly in blocking.get(level, [])):
+            if eid not in legs:
                 continue
-            valid.append((d, eid, s, proj))
+            walked, path, s = legs[eid]
+            valid.append((walked, eid, s, Point(path[-1]), path, d))
+        valid.sort(key=lambda t: (t[0], t[5]))
         if valid:
-            d, eid, s, proj = valid[0]
+            d, eid, s, proj, path, straight = valid[0]
             vnode = f"{kind[:3]}:{pid}@{eid}"
             splits.setdefault(eid, []).append((s, vnode))
             att = Attachment(
                 pid, kind, vnode, edge_id=eid, distance_m=d * mpu, projection=(proj.x, proj.y), outside_walkable=outside,
-                confirmed=bool(attach_edge),
+                confirmed=bool(attach_edge), path=[tuple(p) for p in path], straight_m=straight * mpu,
             )
             # Keep the other candidate connections (one per segment) so the route via each can be compared
             # (starting locations and destinations alike).
@@ -253,7 +263,7 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             # itself – typically the end of the walkway that leads to it – so it is not compared.
             if not attach_edge and settings.connection_check and not (kind == "destination" and d * mpu <= ON_SEGMENT_M):
                 chosen_ends = {(nodes[x].x, nodes[x].y) for x in (eid_edge[eid].a, eid_edge[eid].b)}
-                for k, (d2, eid2, s2, p2) in enumerate(valid[1:], 1):
+                for k, (d2, eid2, s2, p2, path2, _st2) in enumerate(valid[1:], 1):
                     if eid2 == eid:
                         continue
                     # nearest point of the other segment is a shared end of the chosen segment: same walkway
@@ -264,6 +274,7 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                     alt_v = f"{'lal' if kind == 'location' else 'dal'}:{pid}#{k}@{eid2}"
                     splits.setdefault(eid2, []).append((s2, alt_v))
                     att.alternatives.append((alt_v, eid2, d2 * mpu))
+                    att.alt_paths.append([tuple(p) for p in path2])
             attachments[pid] = att
             return
         if attach_edge and attach_edge not in edge_lines:
@@ -271,7 +282,9 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         elif attach_edge and not cands:
             problem = f"confirmed connection segment '{attach_edge}' is more than {settings.snap_tolerance_m:g} m away"
         elif cands:
-            problem = "access to nearest route segment blocked by obstacle/restricted zone"
+            problem = (f"no clear access: every way to the route segments within {settings.snap_tolerance_m:g} m is "
+                       "blocked by an obstacle, restricted zone or wall (or the walk around it is longer than "
+                       f"{settings.snap_tolerance_m:g} m)")
         else:
             problem = f"no verified route segment within {settings.snap_tolerance_m:g} m on level {level}"
         attachments[pid] = Attachment(pid, kind, None, problem=problem, outside_walkable=outside)
@@ -409,8 +422,12 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
             head_delay_reason="",
             connector=True,
         )
+        path = list(att.path) if att.path and len(att.path) > 2 else None
+        if path is not None:
+            leg["detour"] = True  # the leg walks around a wall or obstacle
+            leg["label"] = "Access leg (around wall/obstacle)"
         if att.kind == "location":
-            leg["geom"] = [(src.x, src.y), pos[att.graph_node]]
+            leg["geom"] = (path[:-1] + [pos[att.graph_node]]) if path else [(src.x, src.y), pos[att.graph_node]]
             leg["head"] = att.graph_node
             _add_arc(G, node_id, att.graph_node, leg)
             for k, (alt_v, eid2, dist_m) in enumerate(att.alternatives, 1):
@@ -418,10 +435,12 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                 pos[alt_node] = (src.x, src.y)
                 level_of[alt_node] = src.level
                 G.add_node(alt_node, kind="location_alt", ref=pid)
+                ap = att.alt_paths[k - 1] if k - 1 < len(att.alt_paths) else None
+                geom = (list(ap[:-1]) + [pos[alt_v]]) if ap and len(ap) > 2 else [(src.x, src.y), pos[alt_v]]
                 _add_arc(G, alt_node, alt_v, dict(leg, edge_id=f"access_alt:{pid}#{k}", plan_len_m=dist_m,
-                                                  geom=[(src.x, src.y), pos[alt_v]], head=alt_v))
+                                                  geom=geom, head=alt_v))
         else:
-            leg["geom"] = [pos[att.graph_node], (src.x, src.y)]
+            leg["geom"] = ([pos[att.graph_node]] + list(reversed(path))[1:]) if path else [pos[att.graph_node], (src.x, src.y)]
             leg["head"] = node_id
             _add_arc(G, att.graph_node, node_id, leg)
             # Alternative connections end in separate dead-end nodes: they are never routing targets,
@@ -431,8 +450,10 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
                 pos[alt_node] = (src.x, src.y)
                 level_of[alt_node] = src.level
                 G.add_node(alt_node, kind="destination_alt", ref=pid)
+                ap = att.alt_paths[k - 1] if k - 1 < len(att.alt_paths) else None
+                geom = ([pos[alt_v]] + list(reversed(ap))[1:]) if ap and len(ap) > 2 else [pos[alt_v], (src.x, src.y)]
                 _add_arc(G, alt_v, alt_node, dict(leg, edge_id=f"access_alt:{pid}#{k}", plan_len_m=dist_m,
-                                                  geom=[pos[alt_v], (src.x, src.y)], head=alt_node))
+                                                  geom=geom, head=alt_node))
         if att.outside_walkable:
             warnings.append(f"{att.kind.title()} {pid} lies outside the verified walkable area – results provisional")
 
@@ -440,7 +461,9 @@ def build_network(model: DrawingModel, mpu: float, settings: Settings, overrides
         if att.problem:
             warnings.append(f"{att.kind.title()} {pid}: {att.problem}")
 
-    return Network(G, mpu, pos, level_of, attachments, warnings, excluded, used, proposed_edges, diagnostics)
+    net = Network(G, mpu, pos, level_of, attachments, warnings, excluded, used, proposed_edges, diagnostics)
+    net.barriers = barriers
+    return net
 
 
 def _check_rise(e, la: str, lb: str, elev: dict, settings, warnings: list[str]) -> None:

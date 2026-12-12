@@ -2,7 +2,8 @@ export type Status = "confirmed" | "proposed" | "rejected";
 export type NodeType = "junction" | "door" | "exit" | "stair_landing" | "ladder_landing" | "access" | "gate";
 export type EdgeKind =
   | "walkway" | "corridor" | "platform" | "road" | "exit_route" | "door_passage" | "ramp" | "stair" | "ladder";
-export type ZoneKind = "walkable_confirmed" | "walkable_proposed" | "restricted" | "obstacle" | "unclassified";
+// wall: open line through the points (blocks access legs except at door nodes); building: closed outline with door gaps
+export type ZoneKind = "walkable_confirmed" | "walkable_proposed" | "restricted" | "obstacle" | "wall" | "building" | "unclassified";
 export type DestCategory = "primary_muster" | "secondary_muster" | "temporary_refuge" | "safe_area" | "assembly_area";
 
 export interface Level { id: string; name: string; elevation_m: number }
@@ -143,6 +144,7 @@ export interface DeadEnd {
 export interface AreaResult {
   area_id: string; name: string; level: string; category: string; personnel: number; person_category: string;
   points_sampled: number; points_without_route: number; interior_points_beyond_snap: number; points_in_obstacles: number;
+  points_without_clear_access?: number; no_clear_access_points?: number[][];
   problem?: string | null; worst_point: { xy: number[]; source: string; estimated_time_s: number; access_leg_m: number } | null;
   worst: RouteResult | null; locations: string[]; assessment: Assessment; personnel_counted_at?: string;
 }

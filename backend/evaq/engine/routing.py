@@ -630,7 +630,7 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
         "Stair travel distance is measured along the pitch: √(plan length² + rise²) unless a measured length is entered.",
         f"Route optimisation objective: minimum estimated {'travel time' if settings.objective == 'time' else 'distance'}.",
         f"Destination selection: {'nearest available valid destination' if settings.destination_mode == 'nearest' else 'user-assigned destination (nearest used if unavailable)'}.",
-        f"Starting locations and destinations connect to the route network by a straight access leg (≤ {settings.snap_tolerance_m:g} m) that does not cross obstacle or restricted zones.",
+        f"Starting locations and destinations connect to the route network by an access leg whose walked length is ≤ {settings.snap_tolerance_m:g} m. The leg is straight when clear; otherwise it walks around obstacle and restricted zones and around walls and building outlines, passing only through marked doors (door gap snap {settings.access.door_gap_snap_m:g} m, wall thickness {settings.access.wall_thickness_m:g} m). A point with no such leg is reported as having no clear access.",
         "Every route segment is checked against obstacle and restricted zones on its level; segments passing through "
         "one are excluded unless confirmed by the engineer.",
         "Where a starting location or a destination lies within the snap tolerance of more than one segment, the route "

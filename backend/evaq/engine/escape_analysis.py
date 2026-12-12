@@ -42,6 +42,7 @@ from shapely.ops import unary_union
 
 from ..models import Area, CriteriaSet, Criteria, DrawingModel, Location, Settings
 from .network import SINK, Network, Overrides, build_network
+from .access import access_legs
 from .timing import MOBILITY_LIMITED, arc_cost, pre_movement_delays, resolve_profile
 
 SKIP_KINDS = {"location", "location_alt", "destination_alt"}
@@ -494,34 +495,36 @@ def sample_area(net: Network, model: DrawingModel, settings: Settings, ov: Overr
     snap = settings.snap_tolerance_m / mpu
     unconnected = 0
     in_obstacle = 0
+    no_access = 0
+    no_access_xy = []
+    bars = getattr(net, "barriers", None)
+    lb = bars.get(area.level) if bars is not None else None
+    if lb is None:
+        from .access import LevelBarriers
+        lb = LevelBarriers()
     for src, (x, y) in extra:
         P = Point(x, y)
-        if blk is not None and blk.buffer(-1e-6).contains(P):
+        if (blk is not None and blk.buffer(-1e-6).contains(P)) or lb.inside((x, y)):
             in_obstacle += 1
             continue
-        best = None
-        cands = sorted(((arc[0].distance(P), k) for k, arc in enumerate(arcs)), key=lambda t: t[0])
-        for dist, k in cands:
-            if dist > snap:
-                break
-            arc = arcs[k]
-            s = arc[0].project(P)
-            q = arc[0].interpolate(s)
-            if dist > 1e-9 and blk is not None:
-                leg = LineString([(x, y), (q.x, q.y)])
-                if leg.intersects(blk) and not leg.touches(blk):
-                    continue
-            best = (dist, arc, s)
-            break
-        if best is None:
+        near = {k: arc[0] for k, arc in enumerate(arcs) if arc[0].distance(P) <= snap}
+        if not near:
             unconnected += 1
             continue
-        dist, arc, s = best
+        # walked access leg: straight when clear, around obstacles / walls (through door gaps) otherwise
+        legs = access_legs((x, y), near, lb, snap)
+        if not legs:
+            no_access += 1
+            no_access_xy.append([round(x, 2), round(y, 2)])
+            continue
+        k, (walked, path, s) = min(legs.items(), key=lambda kv: (kv[1][0], arcs[kv[0]][0].distance(P)))
+        arc = arcs[k]
         t = value_at(arc, s)
-        leg_m = dist * mpu
+        leg_m = walked * mpu
         pts.append(dict(xy=[x, y], source=src, time_s=(t + leg_m / v_h) if t is not None else None,
-                        leg_m=round(leg_m, 2), edge_id=arc[5]))
+                        leg_m=round(leg_m, 2), edge_id=arc[5], leg_detour=len(path) > 2))
     return dict(points=pts, unconnected_points=unconnected, points_in_obstacles=in_obstacle,
+                no_clear_access=no_access, no_clear_access_points=no_access_xy[:50],
                 profile=profile.id)
 
 
@@ -761,6 +764,8 @@ def run(model: DrawingModel, mpu: float, settings: Settings, ov: Overrides, net:
                    points_without_route=len(pts) - len(timed),
                    interior_points_beyond_snap=smp.get("unconnected_points", 0),
                    points_in_obstacles=smp.get("points_in_obstacles", 0),
+                   points_without_clear_access=smp.get("no_clear_access", 0),
+                   no_clear_access_points=smp.get("no_clear_access_points", []),
                    problem=smp.get("problem"), worst_point=None, worst=None, locations=[])
         if worst:
             row["worst_point"] = dict(xy=[round(worst["xy"][0], 2), round(worst["xy"][1], 2)], source=worst["source"],
@@ -842,6 +847,12 @@ def run(model: DrawingModel, mpu: float, settings: Settings, ov: Overrides, net:
             _check(extra_checks, "coverage", "Area coverage", row["interior_points_beyond_snap"], 0, "not_checked", "points",
                    detail=f"{row['interior_points_beyond_snap']} sampled point(s) inside the area are more than "
                           f"{settings.snap_tolerance_m:g} m from any route")
+        if row.get("points_without_clear_access"):
+            n = row["points_without_clear_access"]
+            _check(extra_checks, "access", "Clear access to a route", n, 0, "not_checked", "points",
+                   detail=f"{n} sampled point(s) inside the area cannot reach a route within "
+                          f"{settings.snap_tolerance_m:g} m without crossing an obstacle, restricted zone or wall "
+                          "(no marked door)")
         if not row["points_sampled"] and not row["locations"]:
             _check(extra_checks, "route", "Escape route", None, None, "fail", "",
                    detail=row.get("problem") or "no route segment inside or near the area")
@@ -925,7 +936,10 @@ def _combine(verdicts: list[tuple[str, dict]], extra_checks: list[dict], crit, w
 DEFINITIONS = {
     "farthest_point": "Start points are sampled on the route network inside the area, at its corners and on a grid of "
                       "interior points within the snap tolerance of a route (never inside an obstacle or restricted "
-                      "zone). The point with the longest escape time is routed in full.",
+                      "zone). Each corner or grid point reaches the route by the shortest walk that goes around "
+                      "obstacles, restricted zones and walls (through marked doors only); a point with no such walk "
+                      "within the snap tolerance is counted as having no clear access. The point with the longest "
+                      "escape time is routed in full.",
     "dead_end": "A length of walkway, measured from a free end, along which a person can move in one direction only "
                 "(direction arrows ignored) until the first branch point where a choice of direction exists. A "
                 "length that leads straight to a destination is a single route, not a dead end. Length is measured "

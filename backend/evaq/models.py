@@ -54,7 +54,11 @@ ZoneKind = Literal[
     "restricted",
     "obstacle",
     "unclassified",
+    "wall",
+    "building",
 ]
+# wall: an open polyline (2+ points) that cannot be crossed except at a door, gate or exit node on it.
+# building: a closed outline whose edges are walls (same door rule); its inside is walkable.
 
 
 class Level(BaseModel):
@@ -342,6 +346,14 @@ class EscapeAnalysisSettings(BaseModel):
     default_criteria_id: Optional[str] = None
 
 
+class AccessSettings(BaseModel):
+    """Open item 1: access legs walk around walls and obstacles (engineering inputs, not regulation)."""
+
+    door_gap_snap_m: float = Field(1.0, description="A door, gate or exit node within this distance of a wall or "
+                                                    "building outline opens the wall there")
+    wall_thickness_m: float = Field(0.1, description="Thickness given to drawn walls for the access-leg check")
+
+
 class HeatBand(BaseModel):
     max_s: Optional[float]
     color: str
@@ -419,6 +431,7 @@ class Settings(BaseModel):
     congestion: CongestionSettings = Field(default_factory=CongestionSettings)
     vertical: VerticalSettings = Field(default_factory=VerticalSettings)
     escape: EscapeAnalysisSettings = Field(default_factory=EscapeAnalysisSettings)
+    access: AccessSettings = Field(default_factory=AccessSettings)
 
 
 # ---------------------------------------------------------------------------

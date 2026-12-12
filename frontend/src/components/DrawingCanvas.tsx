@@ -56,10 +56,12 @@ const TOOL_META: Record<Tool, { icon: ReactNode; label: string; key?: string }> 
 };
 
 const EDGE_KINDS: EdgeKind[] = ["walkway", "corridor", "platform", "road", "exit_route", "door_passage", "ramp", "stair", "ladder"];
-const ZONE_KINDS: ZoneKind[] = ["obstacle", "restricted", "walkable_confirmed", "walkable_proposed", "unclassified"];
+const ZONE_KINDS: ZoneKind[] = ["obstacle", "restricted", "wall", "building", "walkable_confirmed", "walkable_proposed", "unclassified"];
 const ZONE_STYLE: Record<string, { fill: string; stroke: string; layer: string }> = {
   obstacle: { fill: "rgba(51,65,85,0.28)", stroke: "#334155", layer: "obstacles" },
   restricted: { fill: "rgba(220,53,69,0.18)", stroke: "#DC3545", layer: "obstacles" },
+  wall: { fill: "rgba(0,0,0,0)", stroke: "#0F172A", layer: "obstacles" },
+  building: { fill: "rgba(0,0,0,0)", stroke: "#0F172A", layer: "obstacles" },
   walkable_confirmed: { fill: "rgba(33,163,102,0.14)", stroke: "#21A366", layer: "walkable" },
   walkable_proposed: { fill: "rgba(0,169,157,0.08)", stroke: "#00A99D", layer: "walkable" },
   unclassified: { fill: "rgba(148,163,184,0.15)", stroke: "#94A3B8", layer: "structures" },
@@ -410,7 +412,7 @@ export default function DrawingCanvas({
   });
 
   // ---- render data ------------------------------------------------------------
-  const zones = (model?.zones || []).filter((z) => onLevel(z.level) && z.points.length >= 3 && layers[(ZONE_STYLE[z.kind]?.layer || "structures") as keyof typeof layers]);
+  const zones = (model?.zones || []).filter((z) => onLevel(z.level) && z.points.length >= (z.kind === "wall" ? 2 : 3) && layers[(ZONE_STYLE[z.kind]?.layer || "structures") as keyof typeof layers]);
   const edges = useMemo(() => (model?.edges || []).map((e) => ({ e, pl: model ? edgePolyline(model, e, nodeMap) : null })).filter((x) => x.pl), [model, nodeMap]);
   const closed = new Set(closedEdges);
   const highlighted = run?.results.find((r) => r.location_id === highlight);
@@ -456,7 +458,7 @@ export default function DrawingCanvas({
               const s = ZONE_STYLE[z.kind];
               const sel = selection?.type === "zone" && selection.id === z.id;
               return (
-                <Line key={z.id} points={flat(z.points)} closed fill={s.fill} stroke={sel ? "#00A99D" : s.stroke} strokeWidth={sel ? 2.5 : 1}
+                <Line key={z.id} points={flat(z.points)} closed={z.kind !== "wall"} fill={z.kind === "wall" ? undefined : s.fill} stroke={sel ? "#00A99D" : s.stroke} strokeWidth={sel ? 2.5 : (z.kind === "wall" || z.kind === "building" ? 2 : 1)}
                   strokeScaleEnabled={false} dash={z.kind.endsWith("proposed") || z.kind === "unclassified" ? [6, 4] : undefined}
                   onClick={(ev) => { if (tool === "select") { ev.cancelBubble = true; st.select({ type: "zone", id: z.id }); } }} />
               );

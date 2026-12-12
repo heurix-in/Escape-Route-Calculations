@@ -22,7 +22,7 @@ function EscapeAnalysisCard({ run }: { run: CalcRun }) {
               <thead><tr><th>Area</th><th>Category</th><th className="text-right">Points</th><th className="text-right">Worst s</th><th className="text-right">Worst m</th><th>Destination</th><th>Verdict</th><th>Reason</th></tr></thead>
               <tbody>{ea.areas.map((a) => (
                 <tr key={a.area_id}><td><span className="font-mono text-[11px]">{a.area_id}</span> {a.name}</td><td>{a.category.replace("_", " ")} · {a.level}</td>
-                  <td className="num">{a.points_sampled}{a.interior_points_beyond_snap ? ` (+${a.interior_points_beyond_snap} out of reach)` : ""}</td>
+                  <td className="num">{a.points_sampled}{a.interior_points_beyond_snap ? ` (+${a.interior_points_beyond_snap} out of reach)` : ""}{a.points_without_clear_access ? ` (+${a.points_without_clear_access} no clear access)` : ""}</td>
                   <td className="num">{fmt(a.worst?.total_time_s)}</td><td className="num">{fmt(a.worst?.distance_m)}</td><td>{a.worst?.destination_name || "–"}</td>
                   <td><VerdictBadge v={a.assessment.verdict} /></td>
                   <td className="max-w-[420px]">{a.assessment.verdict === "pass" ? "" : a.assessment.reasons.map((t, i) => <div key={i}>• {t}</div>)}</td></tr>
