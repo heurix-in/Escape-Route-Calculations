@@ -473,6 +473,10 @@ class UncertaintySettings(BaseModel):
 
 
 class AsetRsetSettings(BaseModel):
+    basis: Literal["arrival", "strict"] = Field(
+        "arrival", description="arrival: margin = least time by which the person clears any point of the route "
+        "(and their start) before it is impaired; ASET = RSET + that margin. strict: ASET = first time the "
+        "location or any point of its route is impaired, even a point the person has already passed")
     min_margin_s: float = Field(0.0, description="Margin (ASET – RSET) below which a location is flagged "
                                                   "(user input; 0 = flag only negative margins)")
     sample_step_m: float = Field(1.0, gt=0, description="Spacing of the points checked along each route segment")

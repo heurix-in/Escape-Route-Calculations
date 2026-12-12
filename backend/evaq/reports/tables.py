@@ -226,13 +226,15 @@ def build_xlsx(ctx: dict) -> bytes:
                  *(((r.get("rset") or {}).get(x)) for x in ("detection_s", "alarm_s", "pre_movement_s",
                                                              "other_allowances_s", "start_delay_s", "travel_s",
                                                              "route_delays_s", "congestion_s", "rset_s")),
-                 r.get("aset_s"), r.get("margin_s"), r.get("margin_along_route_s"), r["aset_status"],
+                 r.get("aset_basis"), r.get("aset_s"), r.get("margin_s"), r.get("aset_arrival_s"),
+                 r.get("margin_arrival_s"), r.get("aset_strict_s"), r.get("margin_strict_s"), r["aset_status"],
                  "; ".join(r.get("flags") or [])] for r in sr["locations"]]
         _sheet(wb, title, ["Scenario", "Scenario run", "Location", "Persons", "Normal (s)", "Scenario (s)",
                            "Increase (s)", "Status", "Destination / reason", "Detection (s)", "Alarm (s)",
                            "Pre-movement (s)", "Other allowances (s)", "Start delay (s)", "Travel (s)",
-                           "Route delays (s)", "Congestion (s)", "RSET (s)", "ASET (s)", "Margin (s)",
-                           "Margin along route (s)", "ASET/RSET status", "Flags"], rows, {1: 24, 3: 24, 9: 30})
+                           "Route delays (s)", "Congestion (s)", "RSET (s)", "ASET basis", "ASET (s)", "Margin (s)",
+                           "ASET arrival (s)", "Margin arrival (s)", "ASET strict (s)", "Margin strict (s)",
+                           "ASET/RSET status", "Flags"], rows, {1: 24, 3: 24, 9: 30})
         _sheet(wb, f"{title} Muster", ["Destination", "Impaired at (s)", "Usable", "Wind", "Persons normal",
                                        "Persons scenario", "Capacity", "Reason"],
                [[dd["name"], dd.get("impaired_s"), "yes" if dd["usable"] else "no", dd.get("wind"),

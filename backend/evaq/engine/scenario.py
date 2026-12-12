@@ -5,16 +5,17 @@ RSET (required safe escape time) per location, from t = 0 (start of the event):
     RSET = detection + alarm + pre-movement(category) + location start delay
            + travel (walking + vertical) + route delays (doors) + congestion delay
 
-ASET (available safe escape time) per location, from the same origin:
+ASET (available safe escape time) per location, from the same origin, on one of two bases
+(settings.aset_rset.basis):
 
-    ASET = earliest time the location or any point of its escape route is impaired
+    arrival (default): the margin is the least time by which the person clears any point
+        of their route (and their start point) before that point is impaired, using the
+        time the person actually reaches it; ASET = RSET + margin.
+    strict: ASET = earliest time the location or any point of its escape route is
+        impaired, even a point the person has already passed; margin = ASET − RSET.
 
-    margin = ASET − RSET    (conservative: compares the person's arrival with the
-                             earliest impairment anywhere on their route)
-
-The "margin along the route" is also given: how much later the person could be
-at every point of their route (and at their start) and still pass before that
-point is impaired. It is never smaller than the conservative margin.
+Both are always worked out and reported; the chosen basis gives the main figure and the
+pass/flag status. The strict margin is never larger than the arrival margin.
 """
 from __future__ import annotations
 
@@ -81,6 +82,7 @@ def assess(model: DrawingModel, calibration: Calibration, settings: Settings, sc
 
     rows = []
     min_margin = settings.aset_rset.min_margin_s
+    basis = settings.aset_rset.basis
     for l in locs:
         n, s = normal[l.id], scen[l.id]
         cong = (sim_loc.get(l.id) or {}).get("congestion_delay_s") or 0.0
@@ -106,17 +108,29 @@ def assess(model: DrawingModel, calibration: Calibration, settings: Settings, sc
             br = rset_breakdown(l, settings, s, cong)
             T_loc = s.get("location_impaired_s")
             T_rt = s.get("route_first_impaired_s")
-            aset = min(x for x in (T_loc, T_rt, INF) if x is not None)
-            row["rset"] = br
-            row["aset_s"] = _r(aset)
-            row["margin_s"] = _r(aset - br["rset_s"]) if not math.isinf(aset) else None
+            strict_aset = min(x for x in (T_loc, T_rt, INF) if x is not None)
             along = min((T_loc - s["departure_s"]) if T_loc is not None else INF,
                         s.get("route_slack_s") if s.get("route_slack_s") is not None else INF) - (cong or 0.0)
-            row["margin_along_route_s"] = _r(along)
-            if math.isinf(aset):
+            strict_margin = None if math.isinf(strict_aset) else strict_aset - br["rset_s"]
+            arrival_margin = None if math.isinf(along) else along
+            arrival_aset = None if arrival_margin is None else br["rset_s"] + arrival_margin
+            row["rset"] = br
+            row["aset_basis"] = basis
+            row["aset_strict_s"] = _r(strict_aset)
+            row["margin_strict_s"] = _r(strict_margin) if strict_margin is not None else None
+            row["aset_arrival_s"] = _r(arrival_aset) if arrival_aset is not None else None
+            row["margin_arrival_s"] = _r(arrival_margin) if arrival_margin is not None else None
+            row["margin_along_route_s"] = row["margin_arrival_s"]
+            if basis == "strict":
+                aset, margin = (None if math.isinf(strict_aset) else strict_aset), strict_margin
+            else:
+                aset, margin = arrival_aset, arrival_margin
+            row["aset_s"] = _r(aset) if aset is not None else None
+            row["margin_s"] = _r(margin) if margin is not None else None
+            if margin is None:
                 row["aset_status"] = "Not reached by the hazard"
-            elif aset - br["rset_s"] < min_margin:
-                row["aset_status"] = "Margin below limit" if aset - br["rset_s"] >= 0 else "Negative margin"
+            elif margin < min_margin:
+                row["aset_status"] = "Margin below limit" if margin >= 0 else "Negative margin"
             else:
                 row["aset_status"] = "OK"
             if row.get("caught_by_hazard"):
@@ -181,7 +195,12 @@ def assess(model: DrawingModel, calibration: Calibration, settings: Settings, sc
         persons_unaffected=people["Unaffected"], persons_rerouted=people["Rerouted"],
         persons_no_viable_route=people["No viable route"],
         max_increase_s=max((r["increase_s"] for r in rows if r.get("increase_s") is not None), default=None),
+        aset_basis=basis,
         min_margin_s=min(margins) if margins else None,
+        min_margin_strict_s=min((r["margin_strict_s"] for r in rows if r.get("margin_strict_s") is not None),
+                                default=None),
+        min_margin_arrival_s=min((r["margin_arrival_s"] for r in rows if r.get("margin_arrival_s") is not None),
+                                 default=None),
         negative_margin=sum(1 for r in rows if r["aset_status"] == "Negative margin"),
         below_margin=sum(1 for r in rows if r["aset_status"] in ("Margin below limit", "Negative margin")),
         destinations_unusable=len(unusable),
@@ -204,7 +223,12 @@ def assess(model: DrawingModel, calibration: Calibration, settings: Settings, sc
         "viable route is used (earliest arrival). Waiting never helps because zones only grow.",
         ("Muster points impaired at any time in the data are not used." if scenario.destination_rule == "any_time"
          else "Muster points may be used if people arrive before they are impaired."),
-        "ASET is the earliest time the location or any point of its route is impaired; margin = ASET − RSET.",
+        ("ASET basis 'arrival': the margin is the least time by which the person clears any point of their "
+         "route (and their start) before it is impaired, at the time they actually reach it; ASET = RSET + margin. "
+         "The strict figure (first impairment anywhere on the route, even behind the person) is also reported."
+         if basis == "arrival" else
+         "ASET basis 'strict': ASET is the earliest time the location or any point of its route is impaired, even "
+         "a point the person has already passed; margin = ASET − RSET. The arrival-based margin is also reported."),
         ("Congestion delay comes from the crowd simulation on the scenario routes; anybody who enters a segment "
          "after the hazard reached it is counted as caught by the hazard." if include_congestion else
          "Congestion is not included (free-flow times)."),

@@ -462,6 +462,11 @@ def build_pdf(ctx: dict) -> bytes:
                 f"{b['hazard_type']}: {b['note']}" for b in sr["hazard"]["basis"]) or "none entered"),
             ("Result", f"{ss_['unaffected']} unaffected, {ss_['rerouted']} rerouted, {ss_['no_viable_route']} without "
                        f"a viable route; {ss_['below_margin']} below the ASET/RSET margin"),
+            ("ASET basis", "arrival – margin = least time by which people clear each point of their route before "
+             "it is impaired; ASET = RSET + margin (strict margin shown alongside)"
+             if ss_.get("aset_basis", "arrival") == "arrival" else
+             "strict – ASET = first impairment of the location or any point of its route, even behind the person "
+             "(arrival-based margin shown alongside)"),
             ("Clearance with congestion", f"{ss_['clearance_time_s']} s" if ss_.get("clearance_time_s") is not None
              else "not given"),
         ]))
@@ -471,19 +476,23 @@ def build_pdf(ctx: dict) -> bytes:
                          _f(r.get("scenario_time_s")), _f(r.get("increase_s")), r["scenario_status"],
                          Paragraph(r.get("scenario_destination") or (r.get("reason") or "–"), CELL)])
         S += [Spacer(1, 3), _table(rows, [34 * mm, 14 * mm, 18 * mm, 18 * mm, 14 * mm, 28 * mm, 54 * mm])]
+        strict = ss_.get("aset_basis", "arrival") == "strict"
+        other = "Arrival m." if strict else "Strict m."
         rows = [["Location", "Detect.", "Alarm", "Pre-mov.", "Travel", "Delays", "Congest.", "RSET", "ASET", "Margin",
-                 "Status"]]
+                 other, "Status"]]
         for r in sr["locations"]:
             b = r.get("rset") or {}
+            om = r.get("margin_arrival_s") if strict else r.get("margin_strict_s")
             rows.append([Paragraph(r["name"], CELL), _f(b.get("detection_s")), _f(b.get("alarm_s")),
                          _f((b.get("pre_movement_s") or 0) + (b.get("other_allowances_s") or 0) + (b.get("start_delay_s") or 0))
                          if b else "–",
                          _f(b.get("travel_s")), _f(b.get("route_delays_s")), _f(b.get("congestion_s")),
                          _f(b.get("rset_s")), _f(r.get("aset_s")) if r.get("aset_s") is not None else "not reached",
-                         _f(r.get("margin_s")), r["aset_status"]])
-        S += [Spacer(1, 3), Paragraph("ASET / RSET (seconds from the start of the event)", H2),
-              _table(rows, [30 * mm, 12 * mm, 12 * mm, 14 * mm, 13 * mm, 13 * mm, 14 * mm, 13 * mm, 18 * mm, 13 * mm,
-                            28 * mm])]
+                         _f(r.get("margin_s")), _f(om), r["aset_status"]])
+        S += [Spacer(1, 3), Paragraph("ASET / RSET (seconds from the start of the event; ASET basis: "
+                                      + ("strict" if strict else "arrival") + ")", H2),
+              _table(rows, [28 * mm, 11 * mm, 11 * mm, 13 * mm, 12 * mm, 12 * mm, 13 * mm, 13 * mm, 15 * mm, 13 * mm,
+                            15 * mm, 24 * mm])]
         rows = [["Destination", "Impaired at (s)", "Usable", "Wind", "Persons N/S", "Capacity"]]
         for dd in sr["destinations"]:
             rows.append([dd["name"], _f(dd.get("impaired_s")) if dd.get("impaired_s") is not None else "not reached",

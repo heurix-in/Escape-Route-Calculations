@@ -247,6 +247,8 @@ export default function Scenarios() {
             ))}
             <Button size="sm" className="mt-2" icon={<Plus size={13} />} onClick={() => setResp("pre_movement", [...resp.pre_movement, { category: "contractor", pre_movement_s: resp.default_pre_movement_s, distribution: { kind: "fixed" }, basis: "User input" }])}>Category</Button>
             <div className="grid grid-cols-2 gap-2 mt-3">
+              <Field label="ASET basis"><Select value={settings.aset_rset.basis ?? "arrival"} onChange={(v) => setSettings({ ...settings, aset_rset: { ...settings.aset_rset, basis: v as "arrival" | "strict" } })} options={[{ value: "arrival", label: "Arrival: margin when each point is reached" }, { value: "strict", label: "Strict: first impairment anywhere on route" }]} /></Field>
+              <div />
               <Field label="ASET − RSET margin limit (s)"><NumInput value={settings.aset_rset.min_margin_s} onChange={(v) => setSettings({ ...settings, aset_rset: { ...settings.aset_rset, min_margin_s: v ?? 0 } })} /></Field>
               <Field label="Reroute around queues: threshold (s)"><NumInput value={settings.rerouting.threshold_s} onChange={(v) => setSettings({ ...settings, rerouting: { ...settings.rerouting, threshold_s: v ?? 10 } })} /></Field>
             </div>
@@ -271,11 +273,11 @@ export default function Scenarios() {
             <Stat label="Below ASET/RSET margin" value={sm.below_margin} tone={sm.below_margin ? "bad" : "ok"} hint={sm.min_margin_s != null ? `lowest margin ${fmt(sm.min_margin_s)} s` : undefined} />
             <Stat label="Clearance (scenario)" value={sm.clearance_time_s == null ? (sm.stranded ? "Incomplete" : "–") : fmt(sm.clearance_time_s, 0)} unit={sm.clearance_time_s == null ? undefined : "s"} tone="teal" hint={sm.caught_by_hazard ? `${sm.caught_by_hazard} caught by the hazard` : undefined} />
           </div>
-          <Card title="Normal vs scenario, ASET / RSET" sub="Seconds from the start of the event" pad={false} className="mb-4">
+          <Card title="Normal vs scenario, ASET / RSET" sub={`Seconds from the start of the event. ASET basis: ${sm.aset_basis === "strict" ? "strict (first impairment anywhere on the route)" : "arrival (margin when each point of the route is reached; ASET = RSET + margin)"}`} pad={false} className="mb-4">
             <div className="overflow-x-auto">
               <table className="tbl">
                 <thead><tr><th>Location</th><th className="text-right">Pers.</th><th className="text-right">Normal</th><th className="text-right">Scenario</th><th className="text-right">Increase</th><th>Status</th><th>Destination</th>
-                  <th className="text-right">Detect.</th><th className="text-right">Alarm</th><th className="text-right">Pre-mov.</th><th className="text-right">Travel</th><th className="text-right">Delays</th><th className="text-right">Congest.</th><th className="text-right">RSET</th><th className="text-right">ASET</th><th className="text-right">Margin</th><th className="text-right">Along route</th><th>ASET/RSET</th></tr></thead>
+                  <th className="text-right">Detect.</th><th className="text-right">Alarm</th><th className="text-right">Pre-mov.</th><th className="text-right">Travel</th><th className="text-right">Delays</th><th className="text-right">Congest.</th><th className="text-right">RSET</th><th className="text-right">ASET</th><th className="text-right">Margin</th><th className="text-right">{sm.aset_basis === "strict" ? "Arrival margin" : "Strict margin"}</th><th>ASET/RSET</th></tr></thead>
                 <tbody>{result.locations.map((r: any) => {
                   const b = r.rset || {};
                   return (
@@ -283,7 +285,7 @@ export default function Scenarios() {
                       <td className="font-medium text-navy">{r.name}</td><td className="num">{r.personnel}</td><td className="num">{fmt(r.normal_time_s)}</td><td className="num">{fmt(r.scenario_time_s)}</td><td className="num">{fmt(r.increase_s)}</td>
                       <td><Badge tone={statusTone(r.scenario_status)}>{r.scenario_status}</Badge></td><td className="text-[12px]">{r.scenario_destination || r.reason || "–"}</td>
                       <td className="num">{fmt(b.detection_s)}</td><td className="num">{fmt(b.alarm_s)}</td><td className="num">{r.rset ? fmt((b.pre_movement_s || 0) + (b.other_allowances_s || 0) + (b.start_delay_s || 0)) : "–"}</td><td className="num">{fmt(b.travel_s)}</td><td className="num">{fmt(b.route_delays_s)}</td><td className="num">{fmt(b.congestion_s)}</td>
-                      <td className="num font-semibold">{fmt(b.rset_s)}</td><td className="num">{r.aset_s == null ? "not reached" : fmt(r.aset_s)}</td><td className="num">{fmt(r.margin_s)}</td><td className="num">{fmt(r.margin_along_route_s)}</td>
+                      <td className="num font-semibold">{fmt(b.rset_s)}</td><td className="num">{r.aset_s == null ? "not reached" : fmt(r.aset_s)}</td><td className="num">{fmt(r.margin_s)}</td><td className="num text-slate-500">{fmt(sm.aset_basis === "strict" ? r.margin_arrival_s : r.margin_strict_s)}</td>
                       <td><Badge tone={statusTone(r.aset_status)}>{r.aset_status}</Badge></td>
                     </tr>);
                 })}</tbody>

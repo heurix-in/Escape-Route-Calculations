@@ -80,7 +80,7 @@ export interface Settings {
   escape: EscapeSettings;
   response?: ResponseSettings;
   uncertainty?: UncertaintySettings;
-  aset_rset?: { min_margin_s: number; sample_step_m: number };
+  aset_rset?: { basis?: "arrival" | "strict"; min_margin_s: number; sample_step_m: number };
   rerouting?: { enabled: boolean; threshold_s: number; max_switches: number };
 }
 // ---- Phase 4 -------------------------------------------------------------

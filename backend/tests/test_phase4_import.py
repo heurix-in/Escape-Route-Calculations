@@ -1,7 +1,7 @@
 """Phase 4 – consequence result importers. Every template describes the same synthetic jet fire
 (squares around E 1045 / N 2000, 75 s after release); mapped with E 1000 / N 2000 at page (0, 0) and
 1 m per unit it lands on the hand-worked corridor, so every format must give the same result:
-normal route kept, ASET 75 s, RSET 80 s, margin −5 s."""
+normal route kept, RSET 80 s, arrival margin 3.3 s (strict: ASET 75 s, margin −5 s)."""
 import json
 from pathlib import Path
 
@@ -35,7 +35,8 @@ def test_contour_templates_give_the_hand_worked_result(name):
     assert all(f.hazard_type == "thermal_radiation" and f.unit == "kW/m2" and f.time_s == 75 for f in fps)
     x = assess(plan(), cal(), settings(), scenario(fps))["locations"][0]
     assert x["scenario_status"] == "Unaffected"
-    assert x["aset_s"] == pytest.approx(75.0) and x["margin_s"] == pytest.approx(-5.0)
+    assert x["aset_strict_s"] == pytest.approx(75.0) and x["margin_strict_s"] == pytest.approx(-5.0)
+    assert x["margin_s"] == pytest.approx(75 - 50 / 1.2 - 30, abs=0.06)
     assert log[0]["level"] == "info"
 
 
@@ -47,7 +48,8 @@ def test_grid_template():
     assert any("25 × 25 cells" in m["message"] for m in log)
     x = assess(plan(), cal(), settings(), scenario(fps))["locations"][0]
     # cells ≥ 12.5 kW/m2 cover x = 39.5 … 50.5 m: still passed at 30 + 50.5/1.2 = 72.1 s < 75 s
-    assert x["scenario_status"] == "Unaffected" and x["aset_s"] == pytest.approx(75.0)
+    assert x["scenario_status"] == "Unaffected" and x["aset_strict_s"] == pytest.approx(75.0)
+    assert x["margin_s"] == pytest.approx(75 - 50.5 / 1.2 - 30, abs=0.06)
 
 
 def test_other_types_template():

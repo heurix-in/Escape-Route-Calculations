@@ -35,27 +35,55 @@ def test_fire_after_person_passes_keeps_route(split):
     assert x["scenario_status"] == "Unaffected"
     assert x["scenario_time_s"] == pytest.approx(80.0)
     assert x["increase_s"] == pytest.approx(0.0)
-    # ASET = first time any point of the route is impaired = 75 s; RSET = 80 s
-    assert x["aset_s"] == pytest.approx(75.0)
     assert x["rset"]["rset_s"] == pytest.approx(80.0)
-    assert x["margin_s"] == pytest.approx(-5.0)
-    # along the route: the person leaves x = 50 at 71.7 s, 3.3 s before the fire reaches it
-    assert x["margin_along_route_s"] == pytest.approx(75 - 50 / 1.2 - 30, abs=0.06)
+    # arrival basis (default): the person leaves x = 50 at 30 + 50/1.2 = 71.67 s, the fire reaches it at
+    # 75 s -> margin 3.33 s (the tightest point on the route); ASET = RSET + margin = 83.33 s
+    slack = 75 - 50 / 1.2 - 30
+    assert x["aset_basis"] == "arrival"
+    assert x["margin_s"] == pytest.approx(slack, abs=0.06)
+    assert x["aset_s"] == pytest.approx(80.0 + slack, abs=0.06)
+    assert x["margin_along_route_s"] == x["margin_arrival_s"] == x["margin_s"]
+    assert x["aset_status"] == "OK"
+    # strict figure still reported: first impairment anywhere on the route = 75 s -> margin -5 s
+    assert x["aset_strict_s"] == pytest.approx(75.0) and x["margin_strict_s"] == pytest.approx(-5.0)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_strict_basis_is_an_option(split):
+    s = settings()
+    s.aset_rset.basis = "strict"
+    r = assess(plan(split), cal(), s, jet_fire(75))
+    x = row_of(r)
+    assert x["aset_basis"] == "strict" and r["summary"]["aset_basis"] == "strict"
+    assert x["aset_s"] == pytest.approx(75.0) and x["margin_s"] == pytest.approx(-5.0)
     assert x["aset_status"] == "Negative margin"
+    # the other basis is still reported
+    assert x["margin_arrival_s"] == pytest.approx(75 - 50 / 1.2 - 30, abs=0.06)
+    assert any("ASET basis 'strict'" in a for a in r["assumptions"])
+    assert r["summary"]["min_margin_strict_s"] == pytest.approx(-5.0)
+
+
+def test_strict_margin_never_above_arrival_margin():
+    for t in (72, 75, 80, 90, 120, 300):
+        x = row_of(assess(plan(), cal(), settings(), jet_fire(t)))
+        if x.get("margin_strict_s") is not None:
+            assert x["margin_strict_s"] <= x["margin_arrival_s"] + 1e-9, t
 
 
 def test_subdivision_does_not_change_scenario_results():
     for t in (20, 70, 72, 75, 90):
         a, b = row_of(assess(plan(False), cal(), settings(), jet_fire(t))), \
             row_of(assess(plan(True), cal(), settings(), jet_fire(t)))
-        for k in ("scenario_status", "scenario_time_s", "aset_s", "margin_s", "margin_along_route_s"):
+        for k in ("scenario_status", "scenario_time_s", "aset_s", "margin_s", "margin_along_route_s",
+                  "aset_strict_s", "margin_strict_s"):
             assert a[k] == b[k], (t, k)
 
 
 def test_release_time_shifts_footprints():
     # release at 50 s + footprint time 25 s = 75 s, same as the 75 s case
     x = row_of(assess(plan(), cal(), settings(), jet_fire(25, release=50)))
-    assert x["scenario_status"] == "Unaffected" and x["aset_s"] == pytest.approx(75.0)
+    assert x["scenario_status"] == "Unaffected" and x["aset_strict_s"] == pytest.approx(75.0)
+    assert x["margin_s"] == pytest.approx(75 - 50 / 1.2 - 30, abs=0.06)
 
 
 def test_not_time_dependent_applies_every_footprint_from_release():
@@ -71,10 +99,28 @@ def test_aset_rset_breakdown_and_margin_states():
     b = x["rset"]
     assert (b["detection_s"], b["alarm_s"], b["pre_movement_s"], b["travel_s"], b["congestion_s"]) == (10, 5, 15, 50, 0)
     assert b["rset_s"] == pytest.approx(80.0)
+    # arrival basis: fire reaches x = 50 at 90 s, the person leaves it at 71.67 s -> margin 18.33 s, ASET 98.33 s
+    assert x["margin_s"] == pytest.approx(90 - 50 / 1.2 - 30, abs=0.06)
+    assert x["aset_s"] == pytest.approx(80 + 90 - 50 / 1.2 - 30, abs=0.06)
+    assert x["aset_status"] == "OK"                      # 18.33 >= 15
+    s.aset_rset.min_margin_s = 20
+    assert row_of(assess(plan(), cal(), s, jet_fire(90)))["aset_status"] == "Margin below limit"
+    # strict basis: ASET 90 s, margin 10 s -> below the 15 s limit, OK with limit 0
+    s.aset_rset.basis = "strict"
+    s.aset_rset.min_margin_s = 15
+    x = row_of(assess(plan(), cal(), s, jet_fire(90)))
     assert x["aset_s"] == pytest.approx(90.0) and x["margin_s"] == pytest.approx(10.0)
     assert x["aset_status"] == "Margin below limit"
     s.aset_rset.min_margin_s = 0
     assert row_of(assess(plan(), cal(), s, jet_fire(90)))["aset_status"] == "OK"
+
+
+def test_arrival_margin_includes_congestion_delay():
+    x = row_of(assess(plan(personnel=2), cal(), settings(), jet_fire(90)))
+    c = x["rset"]["congestion_s"]
+    assert c > 0
+    assert x["margin_s"] == pytest.approx(90 - 50 / 1.2 - 30 - c, abs=0.06)
+    assert x["aset_s"] == pytest.approx(x["rset"]["rset_s"] + x["margin_s"], abs=0.06)
 
 
 def test_congestion_adds_to_rset():
@@ -110,6 +156,7 @@ def test_muster_rule_any_time_vs_on_arrival():
     assert x["scenario_status"] == "Rerouted" and x["scenario_time_s"] == pytest.approx(100.0)
     # the muster point is on the route and impaired at 200 s: ASET 200, margin 100
     assert x["aset_s"] == pytest.approx(200.0) and x["margin_s"] == pytest.approx(100.0)
+    assert x["aset_strict_s"] == pytest.approx(200.0) and x["margin_strict_s"] == pytest.approx(100.0)
 
 
 def test_wind_relation_of_muster_points():
