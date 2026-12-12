@@ -7,3 +7,8 @@ frontend/dist/
 *.tmp
 .venv/
 .env
+
+# Windows desktop build (packaging/windows)
+/build/
+/dist/
+packaging/windows/THIRD-PARTY-LICENSES.txt

@@ -29,6 +29,50 @@ Docker: `docker build -t evaq . && docker run -p 8000:8000 -v evaq-data:/data ev
 
 Tests: `cd backend && python -m pytest` (27 tests: engine, congestion model, vision, ingestion, full API workflow).
 
+## Windows desktop program (.exe)
+
+EVAQ can run as an ordinary Windows program, with no Python, Node or Docker on the PC. The GitHub Actions
+workflow **Windows .exe** (`.github/workflows/windows-exe.yml`) builds it on a Windows machine at GitHub and
+uploads one artifact, `EVAQ-windows-<version>`, holding:
+
+| File | What it is |
+|---|---|
+| `EVAQ-Setup-<version>.exe` | Installer: per-user (no administrator rights), Start menu shortcut, optional desktop icon, uninstaller in *Apps & features*. Publisher "Heurix". |
+| `EVAQ-<version>-windows-x64.zip` | Same program as a folder: unzip anywhere, double-click `EVAQ.exe`. |
+| `EVAQ-<version>-portable.exe` | Single file. Starts more slowly, because it unpacks itself to a temporary folder on every start. |
+| `third-party-inventory.csv` | Licences of everything inside the build (for review before selling). |
+
+**Getting the download:** on GitHub open the repository → **Actions** → **Windows .exe** → the latest green run →
+**Artifacts** → `EVAQ-windows-<version>` (you must be signed in to GitHub). Pushing a tag such as `v1.0.0` also
+attaches the files to that tag's GitHub Release. While the repository is public, releases and artifacts can be
+downloaded by anyone, so tag only when that is what you want.
+
+**Running it:** double-click `EVAQ.exe` (or the Start menu entry). A console window opens, shows the address
+(normally `http://127.0.0.1:8000`) and opens EVAQ in your default browser. EVAQ listens on this computer only.
+Close the console window, or press Ctrl+C in it, to stop EVAQ. Starting it again while it runs just opens the browser.
+
+* Projects are kept in `%LOCALAPPDATA%\EVAQ\data` (log: `%LOCALAPPDATA%\EVAQ\evaq.log`); uninstalling keeps them.
+* Options: `EVAQ.exe --port 8123`, `--data-dir D:\EVAQ-data`, `--no-browser`, `--version`. The usual `EVAQ_*`
+  environment variables (e.g. `EVAQ_AUTH=1`) still apply.
+* **OCR** of scanned drawings needs [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) installed separately;
+  EVAQ finds it on `PATH` or in `C:\Program Files\Tesseract-OCR`. Without it, scanned plans still load but their text is not read.
+* **Server-side MP4/WebM export** of agent runs needs `ffmpeg.exe` on `PATH`; it is not bundled. Without it, use
+  **Record WebM** in the 3D view.
+* **SmartScreen:** the files are not code-signed, so on first run Windows may say "Windows protected your PC".
+  Click **More info → Run anyway**. Signing needs a code-signing certificate (not set up).
+
+Build it yourself on Windows (Python 3.12, Node 22):
+
+```powershell
+cd frontend; npm ci; npm run build; cd ..
+pip install -r backend/requirements-dev.txt "pyinstaller>=6.10"
+pyinstaller --noconfirm --clean packaging/windows/evaq.spec       # -> dist\EVAQ\EVAQ.exe
+python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe          # starts it, runs the demo, builds reports, stops it
+iscc /DAppVersion=1.0.0 packaging\windows\evaq.iss                # installer (needs Inno Setup 6)
+```
+
+From source on any OS the same launcher is `cd backend && python -m evaq.desktop`.
+
 ## Typical workflow
 
 1. **Projects** – create a project (facility, client, engineer, project number).
