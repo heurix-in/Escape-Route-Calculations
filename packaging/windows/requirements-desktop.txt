@@ -1,0 +1,4 @@
+# Extra packages for the desktop build only (not needed for run.sh or Docker).
+# pywebview (BSD-3-Clause) shows EVAQ in its own window; on Windows it uses Microsoft Edge WebView2
+# through pythonnet (MIT). Its WebView2 SDK DLLs are BSD-style licensed by Microsoft.
+pywebview>=6.0,<7

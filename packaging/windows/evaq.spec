@@ -44,10 +44,19 @@ for pkg in ("reportlab", "docx", "openpyxl", "ezdxf", "pypdfium2", "pypdfium2_ra
 # PDFium's DLL sits inside pypdfium2_raw and is loaded by path, so collect it explicitly
 binaries = collect_dynamic_libs("pypdfium2_raw")
 
-hiddenimports = collect_submodules("evaq") + collect_submodules("pypdfium2") + collect_submodules("uvicorn") + [
+# EVAQ's own window: pywebview (its PyInstaller hook brings the WebView2 DLLs) and, on Windows, pythonnet.
+try:
+    import webview  # noqa: F401
+except ImportError:
+    raise SystemExit("pywebview is missing - pip install -r packaging/windows/requirements-desktop.txt")
+# pywebview picks its backend at run time, so name the Windows one (WinForms + Edge WebView2) here.
+window_imports = ["webview", "webview.platforms.winforms", "webview.platforms.edgechromium", "clr", "clr_loader",
+                  "pythonnet"] if sys.platform == "win32" else ["webview"]
+
+hiddenimports = collect_submodules("evaq") + collect_submodules("pypdfium2") + collect_submodules("uvicorn") + window_imports + [
     "pypdfium2_raw",
     "multipart", "python_multipart", "h11", "anyio._backends._asyncio",
-    "sqlalchemy.dialects.sqlite", "pytesseract", "PIL.Image",
+    "sqlalchemy.dialects.sqlite", "pytesseract", "PIL.Image", "PIL.ImageGrab",
 ]
 
 excludes = ["tkinter", "matplotlib", "IPython", "pytest", "_pytest", "PyQt5", "PyQt6", "PySide2", "PySide6",
@@ -69,6 +78,11 @@ a = Analysis(  # noqa: F821
 # EVAQ never reads or writes video through OpenCV, so leave out OpenCV's FFmpeg plug-in
 # (opencv_videoio_ffmpeg*.dll, LGPL, ~25 MB). Server-side video uses a user-installed ffmpeg.exe instead.
 a.binaries = [b for b in a.binaries if "opencv_videoio_ffmpeg" not in b[0].lower()]
+# pywebview carries files for other systems (Android, 32-bit and ARM Windows): leave them out.
+# pywebview looks for all three WebView2Loader folders (win-arm64/x64/x86) at start-up, so they stay.
+_other = ("pywebview-android.jar", "webbrowserinterop.x86.dll")
+a.datas = [d for d in a.datas if not any(o in d[0].lower().replace("\\", "/") for o in _other)]
+a.binaries = [b for b in a.binaries if not any(o in b[0].lower().replace("\\", "/") for o in _other)]
 
 pyz = PYZ(a.pure)  # noqa: F821
 
@@ -93,7 +107,8 @@ if sys.platform == "win32":
         ],
     )
 
-common = dict(name="EVAQ", icon=str(HERE / "evaq.ico"), console=True, upx=False, version=version_info,
+# console=False: EVAQ is a window program (no black console window). Its log goes to evaq.log.
+common = dict(name="EVAQ", icon=str(HERE / "evaq.ico"), console=False, upx=False, version=version_info,
               debug=False, strip=False, bootloader_ignore_signals=False)
 
 if ONEFILE:

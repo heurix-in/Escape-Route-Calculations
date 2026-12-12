@@ -62,7 +62,26 @@ jobs:
       - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r backend/requirements-dev.txt "pyinstaller>=6.10"
+          python -m pip install -r backend/requirements-dev.txt -r packaging/windows/requirements-desktop.txt "pyinstaller>=6.10"
+
+      - name: Microsoft Edge WebView2 Runtime (draws EVAQ's window)
+        run: |
+          # The installer carries Microsoft's small WebView2 bootstrapper and runs it only on PCs that lack the
+          # runtime. Fetch it from Microsoft and check it is signed by Microsoft before packing it.
+          $boot = "packaging/windows/MicrosoftEdgeWebview2Setup.exe"
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $boot
+          $sig = Get-AuthenticodeSignature $boot
+          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
+            throw "WebView2 bootstrapper signature check failed: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "Bootstrapper signed by: $($sig.SignerCertificate.Subject)"
+          $pv = python -c "import sys; sys.path.insert(0, 'backend'); from evaq.desktop import webview2_version; print(webview2_version() or '')"
+          if ($pv) { Write-Host "This build machine already has WebView2 Runtime $pv" }
+          else {
+            Write-Host "No WebView2 Runtime on this build machine - installing it for the window tests"
+            $p = Start-Process $boot -ArgumentList "/silent","/install" -Wait -PassThru
+            Write-Host "bootstrapper exit code $($p.ExitCode)"
+          }
 
       - name: Run the backend tests
         working-directory: backend
@@ -82,6 +101,25 @@ jobs:
       - name: Smoke test (one folder)
         run: python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe
 
+      - name: Window self-test (one folder)
+        id: win1
+        run: python packaging/windows/smoke_test.py dist/EVAQ/EVAQ.exe --window
+
+      - name: Window screenshot (for the log)
+        if: always() && steps.win1.outputs.window_dir != ''
+        run: |
+          $jpg = Join-Path "${{ steps.win1.outputs.window_dir }}" "window-small.jpg"
+          if (Test-Path $jpg) {
+            Write-Host "----- BEGIN EVAQ WINDOW JPEG BASE64 -----"
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($jpg)) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+            Write-Host "----- END EVAQ WINDOW JPEG BASE64 -----"
+          }
+          New-Item -ItemType Directory -Force dist/window-test | Out-Null
+          foreach ($n in "result.json","window.png","window-small.jpg","evaq.log","console.log","downloads") {
+            $f = Join-Path "${{ steps.win1.outputs.window_dir }}" $n
+            if (Test-Path $f) { Copy-Item $f dist/window-test -Recurse -Force }
+          }
+
       - name: Zip the one-folder build
         run: |
           Compress-Archive -Path dist/EVAQ -DestinationPath "dist/EVAQ-$env:EVAQ_VERSION-windows-x64.zip" -CompressionLevel Optimal
@@ -93,7 +131,8 @@ jobs:
             choco install innosetup -y --no-progress
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
-          & $iscc "/DAppVersion=$env:EVAQ_VERSION" "/DSourceDir=$PWD\dist\EVAQ" "/DOutputDir=$PWD\dist" packaging\windows\evaq.iss
+          & $iscc "/DAppVersion=$env:EVAQ_VERSION" "/DSourceDir=$PWD\dist\EVAQ" "/DOutputDir=$PWD\dist" `
+            "/DWebView2Bootstrapper=$PWD\packaging\windows\MicrosoftEdgeWebview2Setup.exe" packaging\windows\evaq.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
 
       - name: Smoke test (installed copy)
@@ -103,6 +142,7 @@ jobs:
           $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
           python packaging/windows/smoke_test.py "$dir\EVAQ.exe"
+          python packaging/windows/smoke_test.py "$dir\EVAQ.exe" --window
           $u = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "uninstaller exit code $($u.ExitCode)" }
           Start-Sleep -Seconds 5
@@ -117,7 +157,9 @@ jobs:
           Move-Item dist/onefile/EVAQ.exe "dist/EVAQ-$env:EVAQ_VERSION-portable.exe"
 
       - name: Smoke test (single file)
-        run: python packaging/windows/smoke_test.py "dist/EVAQ-$env:EVAQ_VERSION-portable.exe"
+        run: |
+          python packaging/windows/smoke_test.py "dist/EVAQ-$env:EVAQ_VERSION-portable.exe"
+          python packaging/windows/smoke_test.py "dist/EVAQ-$env:EVAQ_VERSION-portable.exe" --window
 
       - name: Sizes
         run: |
@@ -135,6 +177,14 @@ jobs:
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: EVAQ-window-test-${{ steps.ver.outputs.version }}
+          path: dist/window-test
+          retention-days: 14
+          if-no-files-found: ignore
 
   release:
     if: github.ref_type == 'tag'

@@ -12,3 +12,4 @@ frontend/dist/
 /build/
 /dist/
 packaging/windows/THIRD-PARTY-LICENSES.txt
+packaging/windows/MicrosoftEdgeWebview2Setup.exe
