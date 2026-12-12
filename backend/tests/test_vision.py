@@ -119,3 +119,16 @@ def test_scanned_drawing_ingest_preprocess_and_detect(tmp_path):
     assert r["method"] == "raster"
     assert r["stats"]["arrowheads"] >= 20
     assert r["stats"]["edges"] >= 8
+
+
+def test_walkable_generation_is_repeatable():
+    """The suggested walkways must be the same on every run and every computer (medial-axis tie-breaks
+    used to be random, so edge counts and anchors could change between runs)."""
+    page = page_of(draw_plant("A", arrows=False))
+    out = []
+    for _ in range(3):
+        m = demo_model("A")
+        m.nodes, m.edges, m.zones = [], [], []
+        r = walkable.generate(page, m, MPU)
+        out.append(([(n["id"], n["x"], n["y"]) for n in r["nodes"]], [(e["a"], e["b"]) for e in r["edges"]]))
+    assert out[0] == out[1] == out[2]
