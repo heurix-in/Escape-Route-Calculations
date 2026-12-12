@@ -696,3 +696,76 @@ class HazardScenario(BaseModel):
     source_files: list[str] = Field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: report document control
+# ---------------------------------------------------------------------------
+
+HEX_COLOR = r"^#[0-9A-Fa-f]{6}$"
+
+
+class Branding(BaseModel):
+    company_name: str = ""
+    primary_color: str = Field("#101C32", pattern=HEX_COLOR, description="Title bars and headings")
+    accent_color: str = Field("#183B64", pattern=HEX_COLOR, description="Table headers")
+    logo_file: Optional[str] = Field(None, description="Stored logo image (set by the logo upload)")
+    footer_text: str = ""
+
+
+class Signoff(BaseModel):
+    name: str
+    at: str
+    comment: str = ""
+    user_id: Optional[str] = None
+
+
+class ReportRevision(BaseModel):
+    """One issued revision of the calculation report. It is pinned to one calculation run and to the exact
+    records (simulation, scenario runs, uncertainty run, comparison) that were current when it was raised, so
+    a report regenerated later shows the same results. Prepared -> checked -> approved, in that order."""
+
+    revision: str = Field(..., min_length=1, max_length=8)
+    purpose: str = "Issued for review"
+    status: Literal["draft", "prepared", "checked", "approved", "superseded"] = "draft"
+    drawing_id: str
+    run_id: str
+    simulation_id: Optional[str] = None
+    comparison_id: Optional[str] = None
+    scenario_run_ids: list[str] = Field(default_factory=list)
+    uncertainty_run_id: Optional[str] = None
+    snapshot: dict = Field(default_factory=dict, description="Record hashes the revision was raised on")
+    snapshot_hash: str = ""
+    prepared: Optional[Signoff] = None
+    checked: Optional[Signoff] = None
+    approved: Optional[Signoff] = None
+    returned: list[Signoff] = Field(default_factory=list, description="Returned for correction (comment kept)")
+    created_at: str = ""
+
+
+class ActionItem(BaseModel):
+    id: str
+    description: str
+    owner: str = ""
+    due: str = ""
+    status: Literal["open", "in_progress", "closed"] = "open"
+    finding: str = Field("", description="Key of the report finding this action answers, e.g. 'fail:L3'")
+    note: str = ""
+
+
+class ReferenceItem(BaseModel):
+    id: str
+    title: str
+    document_number: str = ""
+    revision: str = ""
+    note: str = ""
+
+
+class DocumentControl(BaseModel):
+    document_number: str = ""
+    document_title: str = "Escape Route and Evacuation Time Analysis"
+    branding: Branding = Field(default_factory=Branding)
+    revisions: list[ReportRevision] = Field(default_factory=list)
+    actions: list[ActionItem] = Field(default_factory=list)
+    references: list[ReferenceItem] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list, description="Engineer-entered assumptions")

@@ -14,8 +14,13 @@ from reportlab.lib.units import mm
 from reportlab.platypus import (CondPageBreak, Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer,
                                 Table, TableStyle)
 
+import contextvars
+
 from .. import ENGINE_NAME, ENGINE_VERSION
+from . import content as C
 from . import render
+
+_HDR = contextvars.ContextVar("evaq_pdf_header_colour", default=None)
 
 NAVY = colors.HexColor("#101C32")
 BLUE = colors.HexColor("#183B64")
@@ -48,7 +53,7 @@ def _table(rows, widths=None, header=True, zebra=True, font=7):
           ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
           ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]
     if header:
-        st += [("BACKGROUND", (0, 0), (-1, 0), BLUE), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        st += [("BACKGROUND", (0, 0), (-1, 0), _HDR.get() or BLUE), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                ("FONT", (0, 0), (-1, 0), "Helvetica-Bold", font)]
     if zebra:
         for i in range(1 if header else 0, len(rows)):
@@ -70,6 +75,13 @@ def _img(jpeg: bytes, width=170 * mm):
     return Image(io.BytesIO(jpeg), width=width, height=width * h / w)
 
 
+def _decode(png: bytes):
+    import cv2
+    import numpy as np
+
+    return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+
+
 def _status_label(r):
     s = r["status"]
     return {"ok": "OK", "exceeds_criteria": "EXCEEDS CRITERIA", "no_route": "NO VIABLE ROUTE",
@@ -87,22 +99,56 @@ def build_pdf(ctx: dict) -> bytes:
     any_prov = bool(run["summary"].get("provisional")) or sim_prov or bool(hm and hm.get("provisional"))
     sim_incomplete = bool(sim and sim.get("complete") is False)
     buf = io.BytesIO()
+    meta = C.doc_meta(ctx)
+    tok = _HDR.set(colors.HexColor(meta["accent"]))
+    try:
+        return _build_pdf(ctx, p, d, m, run, sim, cmp, hm, basis, rev, s, sim_prov, any_prov, sim_incomplete, buf, meta)
+    finally:
+        _HDR.reset(tok)
+
+
+def _build_pdf(ctx, p, d, m, run, sim, cmp, hm, basis, rev, s, sim_prov, any_prov, sim_incomplete, buf, meta):
     title = f"Escape Route & Evacuation Time Analysis – {p.info.name}"
+    bar = colors.HexColor(meta["primary"])
+    logo = None
+    if meta["logo_path"]:
+        try:
+            from reportlab.lib.utils import ImageReader
+
+            logo = ImageReader(meta["logo_path"])
+        except Exception:  # pragma: no cover – an unreadable logo is left out
+            logo = None
 
     def on_page(c, doc):
         c.saveState()
-        c.setFillColor(NAVY)
+        c.setFillColor(bar)
         c.rect(0, A4[1] - 14 * mm, A4[0], 14 * mm, fill=1, stroke=0)
+        x0 = 15 * mm
+        if logo is not None:
+            iw, ih = logo.getSize()
+            c.setFillColor(colors.white)
+            c.rect(x0 - 1 * mm, A4[1] - 13 * mm, 10 * mm * iw / ih + 2 * mm, 12 * mm, fill=1, stroke=0)
+            c.drawImage(logo, x0, A4[1] - 12 * mm, height=10 * mm, width=10 * mm * iw / ih, mask="auto")
+            x0 += 10 * mm * iw / ih + 4 * mm
         c.setFillColor(colors.white)
         c.setFont("Helvetica-Bold", 9)
-        c.drawString(15 * mm, A4[1] - 9 * mm, "EVAQ")
+        c.drawString(x0, A4[1] - 9 * mm, (meta["company"] or "EVAQ")[:40])
         c.setFont("Helvetica", 8)
-        c.drawString(30 * mm, A4[1] - 9 * mm, title[:110])
+        right = f"{meta['document_number']} Rev {meta['revision']} – {meta['status_label']}"[:70]
+        rw = c.stringWidth(right, "Helvetica", 8)
+        c.drawRightString(A4[0] - 15 * mm, A4[1] - 9 * mm, right)
+        tx = x0 + c.stringWidth((meta["company"] or "EVAQ")[:40], "Helvetica-Bold", 9) + 6 * mm
+        room = A4[0] - 15 * mm - rw - 6 * mm - tx
+        t_ = meta["title"]
+        while t_ and c.stringWidth(t_, "Helvetica", 8) > room:
+            t_ = t_[:-2]
+        c.drawString(tx, A4[1] - 9 * mm, t_ if t_ == meta["title"] else t_.rstrip() + "…")
         c.setFillColor(colors.HexColor("#475569"))
         c.setFont("Helvetica", 7)
         c.drawString(15 * mm, 8 * mm, f"{p.info.project_number}  |  Drawing {d.meta.drawing_number or d.filename} Rev {rev}"
-                                     f"  |  Run {run['id']}  |  {ENGINE_NAME} {ENGINE_VERSION}"
-                                     + ("  |  PROVISIONAL" if any_prov else ""))
+                                     f"  |  Run {run['id']}  |  snapshot {meta['snapshot_hash'][:12]}  |  {ENGINE_NAME} {ENGINE_VERSION}"
+                                     + ("  |  PROVISIONAL" if any_prov else "")
+                                     + (f"  |  {meta['footer_text']}" if meta["footer_text"] else ""))
         c.drawRightString(A4[0] - 15 * mm, 8 * mm, f"Page {doc.page}")
         c.restoreState()
 
@@ -141,6 +187,18 @@ def build_pdf(ctx: dict) -> bytes:
             f"{sim.get('not_finished_persons', 0)} not finished). No total clearance time is given.</font>", BODY)]
     for n_ in basis.get("notes", []):
         S += [Spacer(1, 2 * mm), Paragraph(n_, SMALL)]
+    S += [Spacer(1, 4 * mm), Paragraph("Document control", H2), _kv([
+        ("Document number / revision", f"{meta['document_number']} Rev {meta['revision']}"),
+        ("Purpose of issue", meta["purpose"]), ("Status", meta["status_label"]),
+        ("Snapshot reference (SHA-256)", meta["snapshot_hash"])]), Spacer(1, 2 * mm),
+        _table(C.signoff_rows(meta), [25 * mm, 45 * mm, 45 * mm, 65 * mm])]
+    if not meta["issued"]:
+        S += [Spacer(1, 2 * mm), Paragraph("<font color='#DC3545'><b>NOT AN APPROVED ISSUE</b> – do not use as a final "
+                                           "engineering result until prepared, checked and approved.</font>", BODY)]
+    hist = C.revision_history(ctx)
+    if len(hist) > 1:
+        S += [Spacer(1, 2 * mm), Paragraph("Revision history", H2),
+              _table(hist, [12 * mm, 36 * mm, 18 * mm, 34 * mm, 26 * mm, 26 * mm, 28 * mm])]
     S.append(PageBreak())
 
     sec = [0]
@@ -237,6 +295,7 @@ def build_pdf(ctx: dict) -> bytes:
         S.append(Paragraph(f"(route figure unavailable: {e})", SMALL))
 
     res = run["results"]
+    sheets = {sh["id"]: sh["check"] for sh in C.route_sheets(ctx)}
     H("Escape Route Distance Calculations")
     rows = [["ID", "Location", "Destination", "Route distance (m)", "Access leg (m)", "Segments", "Status"]]
     for r in res:
@@ -264,6 +323,8 @@ def build_pdf(ctx: dict) -> bytes:
                      _f(r["additional_delay_s"])])
         S.append(KeepTogether([Paragraph(f"{r['location_id']} {r['name']} → {r['destination_name']}: "
                                          f"total {r['total_time_s']:.1f} s", H2), _table(rows)]))
+        for chk in sheets.get(r["location_id"], [])[:3]:
+            S.append(Paragraph(chk, SMALL))
     H("Vertical Movement Calculations")
     rows = [["Location", "Segment", "Type", "Rise (m)", "Travel length (m)", "Speed (m/s)", "Time (s)"]]
     for r in res:
@@ -534,6 +595,28 @@ def build_pdf(ctx: dict) -> bytes:
                   _table(rows, [50 * mm, 45 * mm, 45 * mm, 25 * mm])]
         for w in unc.get("warnings", [])[:8]:
             S.append(Paragraph("• " + w, SMALL))
+    H("Calculation Input Register")
+    S.append(Paragraph("Every input used by the calculation run. EVAQ defaults are engineering starting values, not "
+                       "regulatory criteria: confirm each in the basis of design.", SMALL))
+    S.append(_table(C.input_register(ctx), [12 * mm, 52 * mm, 46 * mm, 32 * mm, 38 * mm], font=6.5))
+    H("Assumptions and References Register")
+    S.append(_table(C.assumptions_register(ctx), [12 * mm, 135 * mm, 33 * mm]))
+    S += [Spacer(1, 3), _table(C.references_register(ctx), [12 * mm, 60 * mm, 40 * mm, 16 * mm, 52 * mm])]
+    H("Scenario Comparison Matrix")
+    mx = C.scenario_matrix(ctx)
+    if len(mx[0]) > 3:
+        S.append(_table(mx, font=6.5))
+    else:
+        S.append(Paragraph("No hazard scenario or uncertainty run belongs to this calculation run.", BODY))
+    H("Annotated Plot Plan")
+    try:
+        S.append(_img(render.to_jpeg(_decode(C.plan_png(ctx, dpi=150)), 2600)))
+        S.append(Paragraph("Start points labelled with escape time and distance; squares are safe destinations.", SMALL))
+    except Exception as e:  # pragma: no cover
+        S.append(Paragraph(f"(plot plan unavailable: {e})", SMALL))
+    H("Action Register")
+    S.append(Paragraph("Engineer-entered actions, and report findings that no action answers yet.", SMALL))
+    S.append(_table(C.action_register(ctx), [12 * mm, 80 * mm, 20 * mm, 16 * mm, 24 * mm, 28 * mm]))
     H("Engineering Observations")
     obs = []
     if sm["max_time_s"] is not None:
@@ -595,7 +678,12 @@ def build_pdf(ctx: dict) -> bytes:
                   ("Model version / hash", f"{run['drawing'].get('model_version')} / {run['model_hash']}"),
                   ("Settings hash", settings_hash),
                   ("Segments used / excluded", f"{run['network']['segments_used']} / {len(run['network']['segments_excluded'])}"),
-                  ("Proposed segments used", ", ".join(run["network"]["proposed_segments_used"]) or "none")]))
+                  ("Proposed segments used", ", ".join(run["network"]["proposed_segments_used"]) or "none"),
+                  ("Report snapshot (SHA-256)", meta["snapshot_hash"]),
+                  ("Snapshot pinned at revision", meta["pinned_hash"] or "not an issued revision"),
+                  ("Scenario runs / record hash", "; ".join(f"{a} / {b}" for a, b in meta["snapshot"]["scenario_runs"]) or "none"),
+                  ("Uncertainty run / record hash", " / ".join(map(str, meta["snapshot"]["uncertainty"]))
+                   if meta["snapshot"]["uncertainty"] else "none")]))
     rows = [["Location", "Start (page units)", "Destination (page units)", "Route segments"]]
     for r in res:
         rows.append([r["location_id"], f"{r['start_xy'][0]:.1f}, {r['start_xy'][1]:.1f}",

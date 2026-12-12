@@ -21,7 +21,7 @@ from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
 from . import verification
 from .models import (Calibration, CoordinateMapping, Destination, Drawing, DrawingModel, HazardScenario, ImpairmentLimit,
-                     Location, Project, ProjectInfo, Settings)
+                     Location, Project, ProjectInfo, ReportRevision, Settings)
 from .pdf import ingest
 from .cad import dxf_import
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
@@ -1207,7 +1207,7 @@ def _check_record(rec: dict, what: str) -> None:
         raise HTTPException(409, f"{what} {rec.get('id')} has been altered since it was saved – it cannot be reported")
 
 
-def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
+def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, pin: Optional[ReportRevision] = None):
     """Assemble a report strictly from one calculation run and the records that belong to it.
 
     * A report for drawing X may only use a calculation run of drawing X
@@ -1219,6 +1219,8 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
       a report on a stored run always shows what was calculated.
     """
     p = _404(store.get_project, pid)
+    if pin is not None:  # an issued report revision fixes every record it was raised on
+        drawing_id, run_id, comparison_id, simulation_id = pin.drawing_id, pin.run_id, pin.comparison_id, pin.simulation_id
     run = _404(store.get_run, pid, run_id) if run_id else None
     if run is not None and run.get("kind", "calculation") != "calculation":
         raise HTTPException(409, f"Run {run_id} is a {run.get('kind')} record, not a calculation run")
@@ -1258,6 +1260,8 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
         if sim.get("model_hash") and sim["model_hash"] != run["model_hash"]:
             raise HTTPException(409, f"Simulation {sim['id']} was made from a different model version than calculation run "
                                      f"{run['id']} – re-run the simulation for this run")
+    elif pin is not None:
+        sim = None
     else:
         sim = store.latest_run(pid, did, "simulation")
         if sim is not None and sim.get("model_hash") != run["model_hash"]:
@@ -1268,7 +1272,7 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
     cmp = _404(store.get_comparison, pid, comparison_id) if comparison_id else None
     if cmp is not None and did not in (cmp["revised"]["id"], cmp["base"]["id"]):
         raise HTTPException(409, f"Comparison {comparison_id} does not involve drawing Rev {d.revision_label}")
-    if cmp is None:
+    if cmp is None and pin is None:
         for c in store.list_comparisons(pid):
             if c["revised"]["id"] == did or c["base"]["id"] == did:
                 cmp = store.get_comparison(pid, c["id"])
@@ -1276,8 +1280,10 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
     # Phase 4: latest scenario assessment per scenario and latest uncertainty run, only when made from the
     # same drawing and the same model version as the calculation run.
     scenario_runs, seen = [], set()
-    for meta in store.list_runs(pid, did, "scenario"):
-        rec = store.get_run(pid, meta["id"])
+    scenario_metas = ([{"id": i} for i in pin.scenario_run_ids] if pin is not None
+                      else store.list_runs(pid, did, "scenario"))
+    for meta in scenario_metas:
+        rec = _404(store.get_run, pid, meta["id"])
         sid = (rec.get("scenario") or {}).get("id")
         if sid in seen:
             continue
@@ -1288,8 +1294,10 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
         _check_record(rec, "Scenario run")
         scenario_runs.append(rec)
     unc = None
-    for meta in store.list_runs(pid, did, "uncertainty"):
-        rec = store.get_run(pid, meta["id"])
+    unc_metas = (([{"id": pin.uncertainty_run_id}] if pin.uncertainty_run_id else []) if pin is not None
+                 else store.list_runs(pid, did, "uncertainty"))
+    for meta in unc_metas:
+        rec = _404(store.get_run, pid, meta["id"])
         if rec.get("model_hash") != run["model_hash"]:
             notes.append(f"Uncertainty run {rec['id']} was made from a different model version and is not included.")
             break
@@ -1315,6 +1323,10 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
         scenario_run_ids=[r["id"] for r in scenario_runs], uncertainty_run_id=unc["id"] if unc else None,
         notes=notes,
     )
+    if pin is not None:
+        if any(r.get("model_hash") != run["model_hash"] for r in scenario_runs + ([unc] if unc else [])) or \
+                len(scenario_runs) != len(pin.scenario_run_ids) or bool(unc) != bool(pin.uncertainty_run_id):
+            raise HTTPException(409, f"Report revision {pin.revision}: a pinned record no longer matches the calculation run")
     return dict(project=p, drawing=d, model=m, run=run, simulation=sim, comparison=cmp, heatmap=hm,
                 scenario_runs=scenario_runs, uncertainty=unc,
                 pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60), report_basis=basis,
@@ -1325,32 +1337,272 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
 
 def _report_name(ctx, ext: str) -> str:
     rev = ctx["report_basis"]["revision_label"]
+    rr = ctx.get("report_revision")
+    if rr is not None and ctx["document_control"].document_number:
+        return f"{_safe_name(ctx['document_control'].document_number)}_Rev{_safe_name(rr.revision)}.{ext}"
     return f"EVAQ_{ctx['project'].info.project_number or ctx['project'].id}_Rev{rev}_{ctx['run']['id']}.{ext}"
+
+
+def _safe_name(s: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:80] or "report"
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: document control – branding, report revisions, prepared/checked/approved, registers
+# ---------------------------------------------------------------------------
+
+from .models import ActionItem, Branding, DocumentControl, ReferenceItem, Signoff  # noqa: E402
+from .reports import content as report_content  # noqa: E402
+
+
+def _find_rev(dc: DocumentControl, rev: str) -> ReportRevision:
+    for r in dc.revisions:
+        if r.revision == rev:
+            return r
+    raise HTTPException(404, f"Report revision {rev} not found")
+
+
+def _doc_ctx(pid, drawing_id=None, run_id=None, comparison_id=None, simulation_id=None, revision: Optional[str] = None,
+             check_snapshot: bool = True):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    pin = _find_rev(dc, revision) if revision else None
+    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, pin)
+    ctx["document_control"] = dc
+    ctx["report_revision"] = pin
+    lp = store.logo_path(pid, dc.branding.logo_file) if dc.branding.logo_file else None
+    ctx["logo_path"] = str(lp) if lp and lp.exists() else None
+    if pin is not None and check_snapshot:
+        now_hash = report_content.snapshot_hash(report_content.snapshot_of(ctx))
+        if now_hash != pin.snapshot_hash:
+            raise HTTPException(409, f"Report revision {pin.revision} no longer matches the records it was raised on "
+                                     "(a record has changed) – raise a new revision")
+    return ctx
+
+
+class DocumentControlUpdate(BaseModel):
+    document_number: Optional[str] = None
+    document_title: Optional[str] = None
+    company_name: Optional[str] = None
+    primary_color: Optional[str] = None
+    accent_color: Optional[str] = None
+    footer_text: Optional[str] = None
+    actions: Optional[list[ActionItem]] = None
+    references: Optional[list[ReferenceItem]] = None
+    assumptions: Optional[list[str]] = None
+
+
+@app.get("/api/projects/{pid}/document")
+def get_document_control(pid: str):
+    _404(store.get_project, pid)
+    return store.get_document_control(pid)
+
+
+@app.put("/api/projects/{pid}/document")
+def put_document_control(pid: str, body: DocumentControlUpdate):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    upd = body.model_dump(exclude_unset=True)
+    b = dc.branding.model_dump()
+    for k in ("company_name", "primary_color", "accent_color", "footer_text"):
+        if k in upd:
+            b[k] = upd.pop(k)
+    try:
+        dc.branding = Branding.model_validate(b)
+    except Exception as e:
+        raise HTTPException(422, f"Branding: {e}")
+    if "actions" in upd:
+        ids = [a["id"] for a in upd["actions"]]
+        if len(set(ids)) != len(ids):
+            raise HTTPException(422, "Action IDs must be unique")
+    data = dc.model_dump()
+    data.update(upd)
+    dc = DocumentControl.model_validate(data)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.update", ", ".join(sorted(body.model_dump(exclude_unset=True))))
+    return dc
+
+
+@app.post("/api/projects/{pid}/document/logo")
+async def upload_logo(pid: str, file: UploadFile = File(...)):
+    _404(store.get_project, pid)
+    data = await file.read()
+    if len(data) > 2 * 1024 * 1024:
+        raise HTTPException(413, "Logo larger than 2 MB")
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    elif data[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    else:
+        raise HTTPException(400, "Logo must be a PNG or JPEG image")
+    dc = store.get_document_control(pid)
+    dc.branding.logo_file = store.save_logo(pid, data, ext)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.logo", f"{file.filename} ({len(data)} bytes)")
+    return dc
+
+
+@app.get("/api/projects/{pid}/document/logo")
+def get_logo(pid: str):
+    dc = store.get_document_control(pid)
+    if not dc.branding.logo_file:
+        raise HTTPException(404, "No logo")
+    f = store.logo_path(pid, dc.branding.logo_file)
+    return FileResponse(f)
+
+
+@app.delete("/api/projects/{pid}/document/logo")
+def delete_logo(pid: str):
+    dc = store.get_document_control(pid)
+    dc.branding.logo_file = None
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.logo", "removed")
+    return dc
+
+
+class RevisionRequest(BaseModel):
+    revision: str
+    purpose: str = "Issued for review"
+    drawing_id: Optional[str] = None
+    run_id: Optional[str] = None
+    simulation_id: Optional[str] = None
+    comparison_id: Optional[str] = None
+
+
+@app.post("/api/projects/{pid}/document/revisions")
+def create_report_revision(pid: str, body: RevisionRequest):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    label = body.revision.strip()
+    if not label or len(label) > 8:
+        raise HTTPException(422, "Revision label must be 1 to 8 characters")
+    if any(r.revision == label for r in dc.revisions):
+        raise HTTPException(409, f"Report revision {label} already exists – use a new revision label")
+    open_ = [r.revision for r in dc.revisions if r.status not in ("approved", "superseded")]
+    if open_:
+        raise HTTPException(409, f"Report revision {open_[0]} is still in review – approve it before raising another")
+    ctx = _report_ctx(pid, body.drawing_id, body.run_id, body.comparison_id, body.simulation_id)
+    snap = report_content.snapshot_of(ctx)
+    rr = ReportRevision(
+        revision=label, purpose=body.purpose, drawing_id=ctx["drawing"].id, run_id=ctx["run"]["id"],
+        simulation_id=ctx["simulation"]["id"] if ctx.get("simulation") else None,
+        comparison_id=ctx["comparison"]["id"] if ctx.get("comparison") else None,
+        scenario_run_ids=[r["id"] for r in ctx.get("scenario_runs") or []],
+        uncertainty_run_id=ctx["uncertainty"]["id"] if ctx.get("uncertainty") else None,
+        snapshot=snap, snapshot_hash=report_content.snapshot_hash(snap), created_at=now())
+    dc.revisions.append(rr)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.revision", f"Report Rev {label} raised on run {rr.run_id} (snapshot {rr.snapshot_hash[:12]})")
+    return rr
+
+
+class SignRequest(BaseModel):
+    step: Literal["prepare", "check", "approve", "return"]
+    name: str = ""
+    comment: str = ""
+
+
+SIGN_ORDER = {"prepare": ("draft", "prepared"), "check": ("prepared", "checked"), "approve": ("checked", "approved")}
+
+
+def _sign_revision(pid: str, rev: str, body: SignRequest, user=None) -> ReportRevision:
+    dc = store.get_document_control(pid)
+    rr = _find_rev(dc, rev)
+    name = (user.name if user is not None else body.name).strip()
+    if not name:
+        raise HTTPException(422, "A name is required to sign")
+    if rr.status in ("approved", "superseded"):
+        raise HTTPException(409, f"Report revision {rev} is {rr.status} and cannot be changed – raise a new revision")
+    _doc_ctx(pid, revision=rev)  # the pinned records must be unchanged before anyone signs
+    so = Signoff(name=name, at=now(), comment=body.comment, user_id=getattr(user, "id", None))
+    if body.step == "return":
+        if rr.status == "draft":
+            raise HTTPException(409, "Nothing to return – the revision has not been prepared")
+        rr.returned.append(so)
+        rr.prepared = rr.checked = None
+        rr.status = "draft"
+    else:
+        need, to = SIGN_ORDER[body.step]
+        if rr.status != need:
+            raise HTTPException(409, f"Cannot {body.step}: revision {rev} is {rr.status}, it must be {need} first")
+        key = lambda s: (s.user_id or s.name.strip().lower()) if s else None  # noqa: E731
+        me = so.user_id or name.lower()
+        if body.step == "check" and key(rr.prepared) == me:
+            raise HTTPException(409, "The checker must be a different person from the preparer")
+        if body.step == "approve" and key(rr.prepared) == me:
+            raise HTTPException(409, "The approver must be a different person from the preparer")
+        setattr(rr, {"prepare": "prepared", "check": "checked", "approve": "approved"}[body.step], so)
+        rr.status = to
+        if to == "approved":
+            for o in dc.revisions:
+                if o is not rr and o.status == "approved":
+                    o.status = "superseded"
+    store.save_document_control(pid, dc)
+    store.audit(pid, f"document.{body.step}", f"Report Rev {rev}: {name}" + (f" – {body.comment}" if body.comment else ""))
+    return rr
+
+
+@app.post("/api/projects/{pid}/document/revisions/{rev}/sign")
+def sign_report_revision(pid: str, rev: str, body: SignRequest):
+    return _sign_revision(pid, rev, body)
+
+
+@app.get("/api/projects/{pid}/document/findings")
+def document_findings(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                      revision: Optional[str] = None):
+    ctx = _doc_ctx(pid, drawing_id, run_id, revision=revision)
+    return report_content.findings(ctx)
 
 
 @app.get("/api/projects/{pid}/reports/pdf")
 def report_pdf(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
-               comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+               comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
     from .reports.pdf_report import build_pdf
 
-    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
     data = build_pdf(ctx)
     store.audit(pid, "report.pdf", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
-                + (f", simulation {ctx['simulation']['id']}" if ctx["simulation"] else ""))
+                + (f", simulation {ctx['simulation']['id']}" if ctx["simulation"] else "")
+                + (f", report Rev {revision}" if revision else ""))
     fn = _report_name(ctx, "pdf")
     return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 @app.get("/api/projects/{pid}/reports/xlsx")
 def report_xlsx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
-                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
     from .reports.tables import build_xlsx
 
-    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
     data = build_xlsx(ctx)
+    store.audit(pid, "report.xlsx", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", report Rev {revision}" if revision else ""))
     fn = _report_name(ctx, "xlsx")
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/projects/{pid}/reports/docx")
+def report_docx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
+    from .reports.docx_report import build_docx
+
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
+    data = build_docx(ctx)
+    store.audit(pid, "report.docx", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", report Rev {revision}" if revision else ""))
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{_report_name(ctx, "docx")}"'})
+
+
+@app.get("/api/projects/{pid}/reports/plan.png")
+def report_plan_png(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                    revision: Optional[str] = None, dpi: float = 200):
+    if not 72 <= dpi <= 400:
+        raise HTTPException(422, "dpi must be between 72 and 400")
+    ctx = _doc_ctx(pid, drawing_id, run_id, None, None, revision)
+    return Response(report_content.plan_png(ctx, dpi), media_type="image/png",
+                    headers={"Content-Disposition": f'attachment; filename="{_report_name(ctx, "png")}"'})
 
 
 @app.get("/api/projects/{pid}/reports/csv")

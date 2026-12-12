@@ -93,7 +93,19 @@ export const api = {
   comparisons: (pid: string) => req<any[]>("GET", `${P(pid)}/comparisons`),
   comparison: (pid: string, cid: string) => req<any>("GET", `${P(pid)}/comparisons/${cid}`),
   overlayUrl: (pid: string, cid: string) => `${P(pid)}/comparisons/${cid}/overlay.png`,
-  reportUrl: (pid: string, kind: "pdf" | "xlsx" | "csv", q: Record<string, string | undefined>) => {
+  documentControl: (pid: string) => req<any>("GET", `${P(pid)}/document`),
+  saveDocumentControl: (pid: string, body: any) => req<any>("PUT", `${P(pid)}/document`, body),
+  uploadLogo: (pid: string, file: File) => { const f = new FormData(); f.append("file", file); return req<any>("POST", `${P(pid)}/document/logo`, f, true); },
+  deleteLogo: (pid: string) => req<any>("DELETE", `${P(pid)}/document/logo`),
+  logoUrl: (pid: string) => `${P(pid)}/document/logo`,
+  createReportRevision: (pid: string, body: any) => req<any>("POST", `${P(pid)}/document/revisions`, body),
+  signReportRevision: (pid: string, rev: string, body: { step: string; name: string; comment?: string }) =>
+    req<any>("POST", `${P(pid)}/document/revisions/${encodeURIComponent(rev)}/sign`, body),
+  findings: (pid: string, q: Record<string, string | undefined>) => {
+    const qs = Object.entries(q).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join("&");
+    return req<any[]>("GET", `${P(pid)}/document/findings${qs ? `?${qs}` : ""}`);
+  },
+  reportUrl: (pid: string, kind: "pdf" | "xlsx" | "csv" | "docx" | "plan.png", q: Record<string, string | undefined>) => {
     const qs = Object.entries(q).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join("&");
     return `${P(pid)}/reports/${kind}${qs ? `?${qs}` : ""}`;
   },

@@ -4,6 +4,7 @@ import { Button, Card, Field, NeedDrawing, PageHeader, Select } from "../compone
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
 import type { RunListItem } from "../lib/types";
+import DocumentControl from "./DocumentControl";
 
 const SECTIONS = ["Project Information", "Facility Information", "Drawing Information", "Drawing Revision", "Scale Calibration", "Calculation Methodology",
   "Assumptions", "Walking Speed Parameters", "Starting Location Register", "Safe Destination Register", "Escape Route Distance Calculations",
@@ -43,13 +44,16 @@ export default function Reports() {
               </Field>
               <Field label="Congestion simulation"><Select value={sid} onChange={setSid} options={[{ value: "", label: "— none —" }, ...sims.map((r) => ({ value: r.id, label: `${new Date(r.created_at).toLocaleString()} · clearance ${r.summary?.clearance_time_s ?? "–"} s` }))]} /></Field>
               <Field label="Revision comparison"><Select value={cid} onChange={setCid} options={[{ value: "", label: "— none —" }, ...cmps.map((c) => ({ value: c.id, label: `Rev ${c.base.revision_label} → Rev ${c.revised.revision_label} · ${new Date(c.created_at).toLocaleString()}` }))]} /></Field>
-              <div className="grid grid-cols-3 gap-2 pt-2">
-                <a href={api.reportUrl(projectId!, "pdf", q)}><Button variant="primary" className="w-full" icon={<FileText size={14} />}>PDF report</Button></a>
+              <div className="grid grid-cols-4 gap-2 pt-2">
+                <a href={api.reportUrl(projectId!, "docx", q)}><Button variant="primary" className="w-full" icon={<FileText size={14} />}>Word</Button></a>
+                <a href={api.reportUrl(projectId!, "pdf", q)}><Button className="w-full" icon={<FileText size={14} />}>PDF</Button></a>
                 <a href={api.reportUrl(projectId!, "xlsx", q)}><Button className="w-full" icon={<FileSpreadsheet size={14} />}>Excel</Button></a>
                 <a href={api.reportUrl(projectId!, "csv", { drawing_id: did, run_id: rid || undefined })}><Button className="w-full" icon={<FileDown size={14} />}>CSV</Button></a>
               </div>
             </div>
           </Card>
+          <p className="text-[11px] text-slate-500">These buttons export a working copy marked DRAFT – NOT ISSUED. Issued revisions are exported from the report revisions list.</p>
+          <DocumentControl did={did} rid={rid} sid={sid} cid={cid} />
           <Card title="PDF report structure">
             <ol className="text-[12px] text-slate-600 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 list-decimal list-inside">
               {SECTIONS.map((s) => <li key={s}>{s}</li>)}

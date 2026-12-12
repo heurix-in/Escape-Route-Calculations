@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from .models import Drawing, DrawingModel, HazardScenario, Project
+from .models import DocumentControl, Drawing, DrawingModel, HazardScenario, Project
 
 _lock = threading.RLock()
 
@@ -245,6 +245,30 @@ class Store:
                             summary=c["results"]["summary"]))
         out.sort(key=lambda r: r["created_at"], reverse=True)
         return out
+
+    # -- document control (Phase 5) --------------------------------------------
+    def get_document_control(self, pid: str) -> DocumentControl:
+        self._p(pid)
+        f = self._p(pid) / "document_control.json"
+        return DocumentControl(**self._read(f)) if f.exists() else DocumentControl()
+
+    def save_document_control(self, pid: str, dc: DocumentControl) -> DocumentControl:
+        self._write(self._p(pid) / "document_control.json", dc.model_dump())
+        return dc
+
+    def logo_path(self, pid: str, name: str) -> Path:
+        if not name.replace("_", "").replace("-", "").replace(".", "").isalnum() or ".." in name:
+            raise KeyError(name)
+        return self._p(pid) / "branding" / name
+
+    def save_logo(self, pid: str, data: bytes, ext: str) -> str:
+        name = f"logo.{ext}"
+        f = self.logo_path(pid, name)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        for old in f.parent.glob("logo.*"):
+            old.unlink()
+        f.write_bytes(data)
+        return name
 
     # -- audit -------------------------------------------------------------------
     def audit(self, pid: str, action: str, detail: str = "", **extra) -> None:

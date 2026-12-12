@@ -255,7 +255,41 @@ def build_xlsx(ctx: dict) -> bytes:
                    [[r["input"], r["change_pct"], r.get("low_max_individual_s"), r.get("high_max_individual_s"),
                      r.get("low_clearance_s"), r.get("high_clearance_s"), r.get("clearance_swing_s")]
                     for r in unc["sensitivity"]], {1: 26})
+    # ---- Phase 5: document control and registers ----
+    from . import content as C
+
+    meta = C.doc_meta(ctx)
+    dcs = [["Document number", meta["document_number"]], ["Revision", meta["revision"]],
+           ["Purpose", meta["purpose"]], ["Status", meta["status_label"]], ["Company", meta["company"]],
+           ["Snapshot (SHA-256)", meta["snapshot_hash"]],
+           ["Pinned at revision", meta["pinned_hash"] or "not an issued revision"]]
+    dcs += [[f"{r[0]} by / date", f"{r[1]} / {r[2]}"] for r in C.signoff_rows(meta)[1:]]
+    _sheet(wb, "Document Control", ["Item", "Value"], dcs, {1: 30, 2: 80})
+    hist = C.revision_history(ctx)
+    _sheet(wb, "Revision History", hist[0], hist[1:], {2: 30})
+    reg = C.input_register(ctx)
+    _sheet(wb, "Input Register", reg[0], reg[1:], {2: 50, 3: 40, 4: 40, 5: 60})
+    reg = C.assumptions_register(ctx)
+    _sheet(wb, "Assumptions Register", reg[0], reg[1:], {2: 120, 3: 30})
+    reg = C.references_register(ctx)
+    _sheet(wb, "References", reg[0], reg[1:], {2: 50, 3: 30, 5: 40})
+    rows = []
+    for sh in C.route_sheets(ctx):
+        for r_ in sh["rows"][1:]:
+            rows.append([sh["id"], *r_])
+        for chk in sh["check"]:
+            rows.append([sh["id"], "", "CHECK", chk])
+    _sheet(wb, "Calculation Sheets", ["Location", *C.route_sheets(ctx)[0]["rows"][0]] if run["results"] else ["Location"],
+           rows, {4: 60})
+    mx = C.scenario_matrix(ctx)
+    _sheet(wb, "Scenario Matrix", mx[0], mx[1:], {1: 30})
+    reg = C.action_register(ctx)
+    _sheet(wb, "Action Register", reg[0], reg[1:], {2: 90, 6: 30})
     _sheet(wb, "Audit Trail", ["Time (UTC)", "Action", "Detail"], [[a["at"], a["action"], a.get("detail", "")] for a in ctx.get("audit", [])], {3: 100})
+    accent = meta["accent"].lstrip("#").upper()
+    for ws_ in wb.worksheets[1:]:  # branded header rows
+        for c in ws_[1]:
+            c.fill = PatternFill("solid", fgColor=accent)
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
