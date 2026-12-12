@@ -200,7 +200,8 @@ def check(model: DrawingModel, drawing: Drawing, settings: Settings) -> dict:
     for i, eid in enumerate(ids):
         ei, li = by_id[eid], lines[eid]
         lev_i = nodes[ei.a].level
-        for j in (tree.query(li) if tree is not None else []):
+        probe = li.buffer(OVERLAP_OFFSET_M / mpu, cap_style=2) if mpu else li
+        for j in (tree.query(probe) if tree is not None else []):
             j = int(j)
             if j <= i:
                 continue
