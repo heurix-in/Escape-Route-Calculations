@@ -146,5 +146,6 @@ Interactive API docs: `http://127.0.0.1:8000/docs`.
   image).
 * Multi-user sign-in, roles, audit log and a database store are available but off by default; see
   `docs/phase5/multi-user.md`. A job queue for long-running vision tasks is not included.
-* The congestion model is a mesoscopic hydraulic model; agent-based microscopic simulation could be added as a further
-  engine.
+* Two crowd models run on the same network: the mesoscopic hydraulic model and an agent-based network model (individual
+  speeds, categories, lanes, spatial queues, counter-flow, rerouting, Monte Carlo); see `docs/phase5/agent-simulation.md`.
+  The agent model moves people along drawn walkways only, not freely across open areas.

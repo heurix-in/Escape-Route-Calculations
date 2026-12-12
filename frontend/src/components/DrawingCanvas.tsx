@@ -39,6 +39,8 @@ interface Props {
   className?: string;
   children?: ReactNode;
   showAlternatives?: boolean;
+  /** People to draw on top of the plan (agent-based playback), in page units */
+  dots?: { x: number; y: number; color: string; level?: string; ring?: boolean }[];
 }
 
 const TOOL_META: Record<Tool, { icon: ReactNode; label: string; key?: string }> = {
@@ -90,7 +92,7 @@ function usePdfPage(url?: string, pageIndex = 0) {
 
 export default function DrawingCanvas({
   tools = ["select", "pan", "measure"], defaultTool = "select", onCalibrate, onProbe, probeRoute, onEdgeClick, closedEdges = [],
-  edgeColors, preview, imageOverlay, className, children, showAlternatives = true,
+  edgeColors, preview, imageOverlay, className, children, showAlternatives = true, dots,
 }: Props) {
   const st = useStore();
   const { model, drawing, projectId, layers, selection, run, heat, highlight, level } = st;
@@ -555,6 +557,11 @@ export default function DrawingCanvas({
               <Line points={flat(probeRoute.path_coords)} stroke="#0F172A" strokeWidth={5} strokeScaleEnabled={false} lineCap="round" opacity={0.85} listening={false} />
             )}
             {probeRoute && <Circle x={probeRoute.start_xy[0]} y={probeRoute.start_xy[1]} radius={6 * k} fill="#0F172A" stroke="white" strokeWidth={2} strokeScaleEnabled={false} listening={false} />}
+            {/* people (agent-based playback) */}
+            {dots && dots.filter((d) => onLevel(d.level)).map((d, i) => (
+              <Circle key={`dot${i}`} x={d.x} y={d.y} radius={3 * k} fill={d.color} stroke={d.ring ? "#DC2626" : "white"}
+                strokeWidth={d.ring ? 1.5 : 0.6} strokeScaleEnabled={false} listening={false} perfectDrawEnabled={false} />
+            ))}
             {/* destinations */}
             {layers.destinations && (model?.destinations || []).filter((d) => onLevel(d.level)).map((d) => {
               const sel = selection?.type === "destination" && selection.id === d.id;

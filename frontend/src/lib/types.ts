@@ -83,6 +83,22 @@ export interface Settings {
   uncertainty?: UncertaintySettings;
   aset_rset?: { basis?: "arrival" | "strict"; min_margin_s: number; sample_step_m: number };
   rerouting?: { enabled: boolean; threshold_s: number; max_switches: number };
+  agents?: AgentSettings;
+}
+// ---- Phase 5: agent-based simulation ------------------------------------
+export interface AgentCategory {
+  id: string; name: string; profile: string; speed_factor: Distribution; body_factor: number;
+  extra_start_s: number; reroutes: boolean;
+}
+export interface ResponderTeam {
+  id: string; name: string; count: number; category: string; from_destination: string; to_location: string; start_s: number;
+}
+export interface AgentSettings {
+  dt_s: number; max_time_s: number; categories: Record<string, AgentCategory>; mix: Record<string, number>;
+  location_mix: Record<string, Record<string, number>>; lane_width_m: number; personal_space_m: number;
+  look_ahead_m: number; counterflow_weight: number; rerouting: boolean; reroute_threshold_s: number;
+  max_reroutes: number; responders: ResponderTeam[]; sample_pre_movement: boolean; iterations: number;
+  seed: number; frame_dt_s: number;
 }
 // ---- Phase 4 -------------------------------------------------------------
 export interface Distribution {

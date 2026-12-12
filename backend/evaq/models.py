@@ -494,6 +494,74 @@ class DynamicRerouting(BaseModel):
     max_switches: int = Field(3, ge=0, description="Route changes allowed per person")
 
 
+class AgentCategory(BaseModel):
+    """One kind of person in the agent-based simulation. Every value is an editable engineering input."""
+
+    id: str
+    name: str
+    profile: str = Field("normal", description="Speed profile (walking, stair, ladder speeds) the factor applies to")
+    speed_factor: Distribution = Field(default_factory=lambda: Distribution(kind="normal", mean=1.0, sd=0.15,
+                                                                            min=0.65, max=1.35),
+                                       description="Per-person multiplier on the profile's speeds")
+    body_factor: float = Field(1.0, ge=0.5, le=4.0, description="Space taken relative to an average adult "
+                                                                "(counts in density, storage and door headway)")
+    extra_start_s: float = Field(0.0, ge=0.0, description="Added to the location's start time")
+    reroutes: bool = Field(True, description="May change route when a queue ahead is long")
+
+
+def default_agent_categories() -> dict[str, AgentCategory]:
+    # Example values for trying the model – NOT validated data. Confirm against the basis of design.
+    return {c.id: c for c in [
+        AgentCategory(id="worker", name="Plant worker"),
+        AgentCategory(id="ppe", name="Worker in heavy PPE / breathing apparatus", body_factor=1.3,
+                      speed_factor=Distribution(kind="normal", mean=0.85, sd=0.1, min=0.6, max=1.1)),
+        AgentCategory(id="visitor", name="Visitor / contractor new to the site", reroutes=False, extra_start_s=30.0,
+                      speed_factor=Distribution(kind="normal", mean=0.9, sd=0.2, min=0.5, max=1.3)),
+        AgentCategory(id="mobility_impaired", name="Mobility-impaired", profile="mobility_impaired", body_factor=2.0,
+                      reroutes=False, speed_factor=Distribution(kind="normal", mean=1.0, sd=0.1, min=0.7, max=1.3)),
+        AgentCategory(id="responder", name="Emergency responder (moves in)", body_factor=1.3,
+                      speed_factor=Distribution(kind="normal", mean=1.1, sd=0.1, min=0.9, max=1.3)),
+    ]}
+
+
+class ResponderTeam(BaseModel):
+    """People who move INTO the plant during the evacuation (counter-flow)."""
+
+    id: str
+    name: str = ""
+    count: int = Field(2, ge=1, le=200)
+    category: str = "responder"
+    from_destination: str = Field(..., description="Destination (muster point / gate) they start from")
+    to_location: str = Field(..., description="Location they head to")
+    start_s: float = Field(0.0, ge=0.0)
+
+
+class AgentSettings(BaseModel):
+    """Agent-based (microscopic) simulation on the escape route network. Runs beside the hydraulic model."""
+
+    dt_s: float = Field(0.25, ge=0.02, le=2.0)
+    max_time_s: float = Field(3600.0, gt=0)
+    categories: dict[str, AgentCategory] = Field(default_factory=default_agent_categories)
+    mix: dict[str, float] = Field(default_factory=lambda: {"worker": 1.0},
+                                  description="Share of each category at every location")
+    location_mix: dict[str, dict[str, float]] = Field(default_factory=dict,
+                                                      description="Per-location mix (location id -> shares)")
+    lane_width_m: float = Field(0.7, gt=0.2, description="Walkways narrower than two lanes allow no overtaking")
+    personal_space_m: float = Field(0.6, gt=0.1, description="Closest following distance in a single lane")
+    look_ahead_m: float = Field(2.0, gt=0.2, description="Stretch ahead over which a person feels the crowd")
+    counterflow_weight: float = Field(1.5, ge=1.0, le=5.0,
+                                      description="An oncoming person counts this many times in the density")
+    rerouting: bool = True
+    reroute_threshold_s: float = Field(10.0, ge=0.0)
+    max_reroutes: int = Field(2, ge=0, le=10)
+    responders: list[ResponderTeam] = Field(default_factory=list)
+    sample_pre_movement: bool = Field(True, description="With the response time line on: sample each person's "
+                                                        "pre-movement from their location category's distribution")
+    iterations: int = Field(20, ge=1, le=500, description="Monte Carlo runs")
+    seed: int = 20261212
+    frame_dt_s: float = Field(1.0, gt=0.0, description="Playback frame interval")
+
+
 class Settings(BaseModel):
     speed_profiles: dict[str, SpeedProfile] = Field(default_factory=default_speed_profiles)
     conditions: Conditions = Field(default_factory=Conditions)
@@ -525,6 +593,7 @@ class Settings(BaseModel):
     response: ResponseSettings = Field(default_factory=ResponseSettings)
     uncertainty: UncertaintySettings = Field(default_factory=UncertaintySettings)
     aset_rset: AsetRsetSettings = Field(default_factory=AsetRsetSettings)
+    agents: AgentSettings = Field(default_factory=AgentSettings)
     rerouting: DynamicRerouting = Field(default_factory=DynamicRerouting)
 
 

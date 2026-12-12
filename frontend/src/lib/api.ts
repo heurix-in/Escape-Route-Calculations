@@ -87,6 +87,7 @@ export const api = {
   routeFromPoint: (pid: string, did: string, body: any) => req<RouteResult>("POST", `${D(pid, did)}/route-from-point`, body),
   heatmap: (pid: string, did: string, body: any = {}) => req<Heatmap>("POST", `${D(pid, did)}/heatmap`, body),
   simulate: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/simulate`, body),
+  agentSimulate: (pid: string, did: string, body: any = {}) => req<any>("POST", `${D(pid, did)}/agent-simulate`, body),
   runs: (pid: string, drawing_id?: string, kind?: string) =>
     req<RunListItem[]>("GET", `${P(pid)}/runs?${drawing_id ? `drawing_id=${drawing_id}&` : ""}${kind ? `kind=${kind}` : ""}`),
   run: (pid: string, rid: string) => req<any>("GET", `${P(pid)}/runs/${rid}`),

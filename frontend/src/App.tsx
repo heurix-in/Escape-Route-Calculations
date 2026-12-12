@@ -16,6 +16,7 @@ import Scenarios from "./pages/Scenarios";
 import Revisions from "./pages/Revisions";
 import SettingsPage from "./pages/SettingsPage";
 import Simulation from "./pages/Simulation";
+import AgentSimulation from "./pages/AgentSimulation";
 import Verification from "./pages/Verification";
 import Login from "./pages/Login";
 import Users from "./pages/Users";
@@ -58,6 +59,7 @@ function Workspace() {
         <Route path="/destinations" element={<Destinations />} />
         <Route path="/calculations" element={<Calculations />} />
         <Route path="/simulation" element={<Simulation />} />
+        <Route path="/agents" element={<AgentSimulation />} />
         <Route path="/scenarios" element={<Scenarios />} />
         <Route path="/revisions" element={<Revisions />} />
         <Route path="/heatmap" element={<HeatmapPage />} />

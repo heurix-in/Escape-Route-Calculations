@@ -1325,6 +1325,69 @@ def run_uncertainty(pid: str, did: str, req: UncertaintyReq):
     return rec
 
 
+class AgentSimReq(CalcRequest):
+    monte_carlo: bool = False
+    iterations: Optional[int] = None
+    seed: Optional[int] = None
+    compare_with_hydraulic: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/agent-simulate")
+def run_agent_simulation(pid: str, did: str, req: AgentSimReq):
+    """Agent-based simulation (Phase 5) beside the hydraulic model, optionally repeated (Monte Carlo)."""
+    from .engine.agents import run_monte_carlo, simulate_agents
+
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    if req.seed is not None:
+        s = s.model_copy(deep=True)
+        s.agents.seed = req.seed
+    if req.iterations is not None:
+        s = s.model_copy(deep=True)
+        s.agents.iterations = max(1, min(500, req.iterations))
+    if req.monte_carlo:
+        mc = run_monte_carlo(m, d.calibration, s, _ov(req))
+        rec = mc.pop("representative")
+        rec["monte_carlo"] = mc
+    else:
+        rec = simulate_agents(m, d.calibration, s, _ov(req))
+    if req.compare_with_hydraulic:
+        h = simulate(m, d.calibration, s, _ov(req))
+        rec["hydraulic"] = dict(clearance_time_s=h["clearance_time_s"], mean_arrival_s=h["mean_arrival_s"],
+                                evacuated=h["evacuated"], complete=h["complete"],
+                                locations={x["location_id"]: x.get("congested_max_s") for x in h["locations"]})
+        if h["clearance_time_s"] and rec["clearance_time_s"]:
+            rec["hydraulic"]["difference_s"] = round(rec["clearance_time_s"] - h["clearance_time_s"], 1)
+    g = verification.gate(d, m)
+    rec["drawing_check"] = g
+    if g["required"] and not g["verified"]:
+        rec["provisional"] = True
+        rec["warnings"].insert(0, f"PROVISIONAL – the drawing check has not been completed for model version "
+                                  f"{g['model_version']}.")
+        rec["status"] = rec["status"] if rec["status"].startswith("PROVISIONAL") else "PROVISIONAL · " + rec["status"]
+    mc = rec.get("monte_carlo")
+    rec.update(kind="agent_simulation", created_at=now(), drawing=ref,
+               label=req.label or ("Agent-based simulation" + (f" ({mc['iterations']} runs)" if mc else "")),
+               engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
+               model_hash=model_hash(m), model_snapshot=m.model_dump(),
+               calibration=d.calibration.model_dump(), settings=s.model_dump(),
+               summary=dict(population=rec["population"], evacuated=rec["evacuated"],
+                            stranded=rec["stranded_persons"], complete=rec["complete"],
+                            provisional=rec["provisional"], status=rec["status"],
+                            clearance_time_s=rec["clearance_time_s"],
+                            evacuated_clearance_time_s=rec["evacuated_clearance_time_s"],
+                            p50_s=mc["clearance"]["p50"] if mc else None,
+                            p90_s=mc["clearance"]["p90"] if mc else None,
+                            p95_s=mc["clearance"]["p95"] if mc else None),
+               overrides=dict(closed_edges=req.closed_edges, unavailable_destinations=req.unavailable_destinations))
+    if req.save:
+        store.save_run(pid, rec)
+        store.audit(pid, "agent_simulation.run", f"Rev {d.revision_label}: {rec['status']}, clearance "
+                    f"{rec['clearance_time_s'] if rec['complete'] else 'not given (incomplete)'} s"
+                    + (f", P90 {mc['clearance']['p90']} s over {mc['iterations']} runs" if mc else ""),
+                    drawing_id=did, run_id=rec["id"])
+    return rec
+
+
 @app.get("/api/projects/{pid}/runs")
 def list_runs(pid: str, drawing_id: Optional[str] = None, kind: Optional[str] = None):
     _404(store.get_project, pid)

@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import {
-  Activity, BarChart3, Building2, Calculator, CheckCircle2, ChevronDown, Compass, FileStack, Flag, FolderKanban,
+  Activity, Footprints, BarChart3, Building2, Calculator, CheckCircle2, ChevronDown, Compass, FileStack, Flag, FolderKanban,
   GitCompareArrows, LayoutDashboard, Loader2, LogOut, Save, UserCog, ScanSearch, Settings, ShieldCheck, Spline, Users, XCircle, Info, Flame, Siren,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -20,6 +20,7 @@ const NAV: { to: string; label: string; icon: ReactNode }[] = [
   { to: "/destinations", label: "Safe Destinations", icon: <Flag size={17} /> },
   { to: "/calculations", label: "Route Calculations", icon: <Calculator size={17} /> },
   { to: "/simulation", label: "Evacuation Simulation", icon: <Activity size={17} /> },
+  { to: "/agents", label: "Agent-Based Simulation", icon: <Footprints size={17} /> },
   { to: "/scenarios", label: "Hazard Scenarios", icon: <Siren size={17} /> },
   { to: "/revisions", label: "Revision Comparison", icon: <GitCompareArrows size={17} /> },
   { to: "/heatmap", label: "Heatmap Analysis", icon: <Flame size={17} /> },
