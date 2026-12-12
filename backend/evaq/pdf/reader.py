@@ -26,6 +26,7 @@ import math
 from dataclasses import dataclass
 from typing import Iterator, Optional, Union
 
+import cv2
 import numpy as np
 import pypdfium2 as pdfium
 import pypdfium2.raw as R
@@ -367,21 +368,85 @@ class Page:
     # -- rendering -----------------------------------------------------------------------------------
     def render(self, zoom: float) -> np.ndarray:
         """BGR uint8 image of the displayed page at *zoom* pixels per point (annotations drawn)."""
+        # same pixel size as the previous renderer: ceil(size × zoom − 0.001)
+        W = max(1, math.ceil(self.width * zoom - 0.001))
+        H = max(1, math.ceil(self.height * zoom - 0.001))
+        img = self._render_scan(zoom, W, H)
+        if img is not None:
+            return img
         bm = self._content().render(scale=zoom, draw_annots=True, may_draw_forms=True, fill_color=(255, 255, 255, 255))
         arr = bm.to_numpy()
         if arr.ndim == 2:
             img = np.repeat(arr[:, :, None], 3, axis=2)
         else:
             img = arr[:, :, :3]
-        # same pixel size as the previous renderer: ceil(size × zoom − 0.001)
-        W = max(1, math.ceil(self.width * zoom - 0.001))
-        H = max(1, math.ceil(self.height * zoom - 0.001))
         img = img[:H, :W]
         if img.shape[0] < H or img.shape[1] < W:
             pad = np.full((H, W, 3), 255, np.uint8)
             pad[: img.shape[0], : img.shape[1]] = img
             img = pad
         return np.ascontiguousarray(img)
+
+    def _render_scan(self, zoom: float, W: int, H: int) -> Optional[np.ndarray]:
+        """A scanned sheet (one upright image and nothing else that shows) is drawn straight from the image's
+        own pixels, resampled with OpenCV. At the scan's own resolution this gives the scan pixel for pixel,
+        which is what the image readers measure on; PDFium's renderer would resample it slightly."""
+        img_h = None
+        m_img = None
+        for t, h, m in self._objects():
+            if t == R.FPDF_PAGEOBJ_IMAGE and img_h is None:
+                img_h, m_img = h, m
+            elif t == R.FPDF_PAGEOBJ_TEXT and R.FPDFTextObj_GetTextRenderMode(h) == R.FPDF_TEXTRENDERMODE_INVISIBLE:
+                continue  # an OCR text layer does not show
+            else:
+                return None
+        if img_h is None:
+            return None
+        a, b, c, d, e, f = m_img
+        if abs(b) > 1e-6 or abs(c) > 1e-6 or abs(a) < 1e-6 or abs(d) < 1e-6:
+            return None
+        bmp = R.FPDFImageObj_GetBitmap(img_h)
+        if not bmp:
+            return None
+        try:
+            fmt = R.FPDFBitmap_GetFormat(bmp)
+            bw, bh = R.FPDFBitmap_GetWidth(bmp), R.FPDFBitmap_GetHeight(bmp)
+            stride = R.FPDFBitmap_GetStride(bmp)
+            chans = {R.FPDFBitmap_Gray: 1, R.FPDFBitmap_BGR: 3, R.FPDFBitmap_BGRx: 4}.get(fmt)
+            if chans is None or bw <= 0 or bh <= 0:
+                return None  # alpha or unusual formats: let PDFium draw the page
+            buf = R.FPDFBitmap_GetBuffer(bmp)
+            raw = np.ctypeslib.as_array(ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)), shape=(bh * stride,))
+            px = raw.reshape(bh, stride)[:, : bw * chans].reshape(bh, bw, chans).copy()
+        finally:
+            R.FPDFBitmap_Destroy(bmp)
+        if chans == 1:
+            px = np.repeat(px, 3, axis=2)
+        else:
+            px = px[:, :, :3]
+        # the image's pixels as they appear on the unrotated sheet (top-left origin, y down) ...
+        if a < 0:
+            px = px[:, ::-1]
+        if d < 0:
+            px = px[::-1]
+        # ... then turned with the sheet (/Rotate turns it clockwise) and placed in displayed coordinates
+        if self.rotation:
+            px = np.rot90(px, k=-(self.rotation // 90))
+        r = self._rect_display(e, f, e + a, f + d)
+        cx0, cy0 = math.floor(r.x0 * zoom + 1e-6), math.floor(r.y0 * zoom + 1e-6)
+        cx1, cy1 = math.ceil(r.x1 * zoom - 1e-3), math.ceil(r.y1 * zoom - 1e-3)
+        tw, th = max(1, cx1 - cx0), max(1, cy1 - cy0)
+        ih, iw = px.shape[:2]
+        if (tw, th) != (iw, ih):
+            interp = cv2.INTER_AREA if tw <= iw and th <= ih else cv2.INTER_LINEAR
+            px = cv2.resize(np.ascontiguousarray(px), (tw, th), interpolation=interp)
+        canvas = np.full((H, W, 3), 255, np.uint8)
+        sx0, sy0 = max(0, -cx0), max(0, -cy0)
+        dx0, dy0 = max(0, cx0), max(0, cy0)
+        cw, ch = min(tw - sx0, W - dx0), min(th - sy0, H - dy0)
+        if cw > 0 and ch > 0:
+            canvas[dy0:dy0 + ch, dx0:dx0 + cw] = px[sy0:sy0 + ch, sx0:sx0 + cw]
+        return np.ascontiguousarray(canvas)
 
     def close(self):
         if self._textpage is not None:
