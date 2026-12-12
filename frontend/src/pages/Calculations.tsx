@@ -1,11 +1,64 @@
 import { AlertTriangle, Ban, Clock, GitBranch, History, Play, Route, Save, Users, XOctagon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import DrawingCanvas from "../components/DrawingCanvas";
-import ResultsTable from "../components/ResultsTable";
+import ResultsTable, { VerdictBadge } from "../components/ResultsTable";
 import { Badge, Button, Card, Field, NeedDrawing, PageHeader, Select, Stat, StatusBadge, Toggle } from "../components/ui";
 import { api } from "../lib/api";
 import { fmt, guard, useStore } from "../lib/store";
-import type { RunListItem, Settings } from "../lib/types";
+import type { CalcRun, RunListItem, Settings } from "../lib/types";
+
+function EscapeAnalysisCard({ run }: { run: CalcRun }) {
+  const ea = run.escape_analysis!;
+  const v = ea.verdicts;
+  return (
+    <Card title="Escape route analysis" className="mt-4"
+      sub={`Locations: ${v.pass} pass · ${v.fail} fail · ${v.review} review · ${v.not_assessed} not assessed. Criteria are user inputs; EVAQ contains no regulatory values.`}>
+      <div className="space-y-4 text-[12px]">
+        {ea.areas.length > 0 && (
+          <div>
+            <div className="font-semibold text-navy mb-1">Areas – farthest credible occupied point</div>
+            <table className="tbl">
+              <thead><tr><th>Area</th><th>Category</th><th className="text-right">Points</th><th className="text-right">Worst s</th><th className="text-right">Worst m</th><th>Destination</th><th>Verdict</th><th>Reason</th></tr></thead>
+              <tbody>{ea.areas.map((a) => (
+                <tr key={a.area_id}><td><span className="font-mono text-[11px]">{a.area_id}</span> {a.name}</td><td>{a.category.replace("_", " ")} · {a.level}</td>
+                  <td className="num">{a.points_sampled}{a.interior_points_beyond_snap ? ` (+${a.interior_points_beyond_snap} out of reach)` : ""}{a.points_without_clear_access ? ` (+${a.points_without_clear_access} no clear access)` : ""}</td>
+                  <td className="num">{fmt(a.worst?.total_time_s)}</td><td className="num">{fmt(a.worst?.distance_m)}</td><td>{a.worst?.destination_name || "–"}</td>
+                  <td><VerdictBadge v={a.assessment.verdict} /></td>
+                  <td className="max-w-[420px]">{a.assessment.verdict === "pass" ? "" : a.assessment.reasons.map((t, i) => <div key={i}>• {t}</div>)}</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <div>
+            <div className="font-semibold text-navy mb-1">Dead ends ({ea.dead_ends.length})</div>
+            {ea.dead_ends.length ? (
+              <table className="tbl">
+                <thead><tr><th>ID</th><th>From</th><th>To branch point</th><th className="text-right">m</th><th>Occupied by</th></tr></thead>
+                <tbody>{ea.dead_ends.map((b) => (
+                  <tr key={b.id}><td>{b.id}</td><td>{b.tip}</td><td>{b.junction}</td><td className="num">{fmt(b.length_m)}</td>
+                    <td>{b.occupied_by.map((o) => `${o.id} (${o.distance_to_junction_m.toFixed(1)} m)`).join(", ") || "–"}</td></tr>
+                ))}</tbody>
+              </table>
+            ) : <span className="text-slate-500">None found.</span>}
+          </div>
+          <div>
+            <div className="font-semibold text-navy mb-1">Single points of failure ({ea.single_points_of_failure.length})</div>
+            {ea.single_points_of_failure.length ? (
+              <table className="tbl">
+                <thead><tr><th>Item</th><th>Type</th><th>Routes depending on it</th><th className="text-right">Persons</th></tr></thead>
+                <tbody>{ea.single_points_of_failure.map((x) => (
+                  <tr key={x.kind + x.id}><td className="font-mono text-[11px]">{x.id}</td><td>{x.type.replace("_", " ")}</td><td>{(x.used_by || []).join(", ")}</td><td className="num">{x.personnel}</td></tr>
+                ))}</tbody>
+              </table>
+            ) : <span className="text-slate-500">None – every route has an alternative that shares no junction.</span>}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
 
 export default function Calculations() {
   const st = useStore();
@@ -44,6 +97,13 @@ export default function Calculations() {
           )}
           <Button variant="primary" icon={<Play size={14} />} onClick={execute}>{scenario ? "Run closure scenario" : "Calculate all locations"}</Button>
         </>} />
+      {run?.drawing_check?.status === "not_checked" && (
+        <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] text-amber-900 flex items-center gap-2">
+          <AlertTriangle size={16} className="shrink-0" />
+          <span>These results are PROVISIONAL: the route network was read automatically and the drawing check is not complete for model version {run.drawing_check.model_version}.</span>
+          <Link to="/verification" className="ml-auto underline font-medium whitespace-nowrap">Open Drawing Check</Link>
+        </div>
+      )}
       {sc && (
         <Card className="mb-4" title="Calculation basis" sub="Changes here apply to this run; save to make them project defaults"
           actions={<Button size="sm" icon={<Save size={13} />} onClick={async () => { await guard(() => api.saveSettings(projectId!, sc), "Saved as project defaults"); st.refreshProject(); }}>Save as defaults</Button>}>
@@ -107,6 +167,36 @@ export default function Calculations() {
                     </tbody>
                   </table>
                 )}
+                {res.assessment && (
+                  <div>
+                    <div className="font-semibold text-navy mb-1 flex items-center gap-2">Acceptance <VerdictBadge v={res.assessment.verdict} />
+                      <span className="font-normal text-slate-500">{res.assessment.criteria_name ? `${res.assessment.criteria_name} (${res.assessment.criteria_source})` : ""}</span></div>
+                    {res.assessment.verdict !== "pass" && res.assessment.reasons.map((t, i) => <div key={i} className={res.assessment!.verdict === "fail" ? "text-bad" : "text-amber-700"}>• {t}</div>)}
+                    {res.assessment.checks.length > 0 && (
+                      <table className="tbl mt-1">
+                        <thead><tr><th>Check</th><th className="text-right">Value</th><th className="text-right">Limit</th><th>Result</th></tr></thead>
+                        <tbody>{res.assessment.checks.map((c, i) => (
+                          <tr key={i}><td>{c.label}</td><td className="num">{typeof c.value === "number" ? c.value.toFixed(1) : String(c.value ?? "–")}</td>
+                            <td className="num">{typeof c.limit === "number" ? c.limit : String(c.limit ?? "–")}</td>
+                            <td><Badge tone={c.result === "pass" ? "ok" : c.result === "fail" ? "bad" : "warn"}>{c.result.replace("_", " ")}</Badge></td></tr>
+                        ))}</tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+                {res.escape && res.total_time_s !== undefined && (
+                  <div>
+                    <div className="font-semibold text-navy mb-1">Escape route checks</div>
+                    <div>Common path {fmt(res.escape.common_path_m ?? undefined)} m{res.escape.common_path_end ? ` (to ${res.escape.common_path_end})` : ""}</div>
+                    <div>Dead-end travel {fmt(res.escape.dead_end_m ?? undefined)} m{res.escape.dead_end_id ? ` in ${res.escape.dead_end_id}` : ""}</div>
+                    <div>{res.escape.node_independent_routes} route(s) sharing no junction</div>
+                    {res.escape.single_points_of_failure.length > 0 && <div className="text-purple-700">All routes pass: {res.escape.single_points_of_failure.map((x) => `${x.type.replace("_", " ")} ${x.id}`).join(", ")}</div>}
+                    {res.escape.vertical?.levels && res.escape.vertical.levels.length > 1 && (
+                      <div>Levels {res.escape.vertical.levels.join(" → ")} · down {fmt(res.escape.vertical.descent_m)} m · up {fmt(res.escape.vertical.ascent_m)} m
+                        {res.escape.vertical.ladders?.length ? ` · ladder ${res.escape.vertical.ladders.join(", ")}` : ""}{res.escape.vertical.stairs?.length ? ` · stair ${res.escape.vertical.stairs.join(", ")}` : ""}</div>
+                    )}
+                  </div>
+                )}
                 <div>
                   <div className="font-semibold text-navy mb-1">Alternatives · {res.independent_routes >= 99 ? "≥2" : res.independent_routes} independent route(s)</div>
                   {res.single_route_dependent && <div className="text-purple-700 mb-1">Single-route dependency – critical segment(s) {res.critical_edges.join(", ")} (purple on drawing)</div>}
@@ -130,6 +220,7 @@ export default function Calculations() {
           <ResultsTable run={run} />
         </Card>
       ) : <Card><p className="text-[13px] text-slate-500">No calculation yet for this drawing. Confirm calibration, verify the network, then calculate.</p></Card>}
+      {run?.escape_analysis && <EscapeAnalysisCard run={run} />}
       {run && run.warnings.length > 0 && (
         <Card title="Model validation warnings" className="mt-4"><ul className="text-[12px] text-amber-800 space-y-0.5">{run.warnings.map((w, i) => <li key={i}>• {w}</li>)}</ul></Card>
       )}

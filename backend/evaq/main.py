@@ -7,26 +7,122 @@ import os
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import ENGINE_NAME, ENGINE_VERSION, calibration as calib
-from .demo import MPU as DEMO_MPU, demo_model, draw_plant
+from .demo import MPU as DEMO_MPU, demo_escape_settings, demo_model, draw_plant
 from .engine.congestion import simulate
 from .engine.network import Overrides
-from .engine.routing import calculate, heatmap, route_from_point
+from .engine.routing import calculate, heatmap, model_hash, route_from_point
 from .interpret import feature_candidates, merge_detected
-from .models import Calibration, Drawing, DrawingModel, Location, Project, ProjectInfo, Settings
+from . import verification
+from .models import (Calibration, CoordinateMapping, Destination, Drawing, DrawingModel, HazardScenario, ImpairmentLimit,
+                     Location, Project, ProjectInfo, ReportRevision, Settings)
 from .pdf import ingest
+from .cad import dxf_import
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
-from .storage import Store, new_id, now
+from .storage import Store, new_id, now, verify_run
 
 app = FastAPI(title="EVAQ – Escape Route & Evacuation Time Analysis", version=ENGINE_VERSION)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 store = Store()
+
+# ---------------------------------------------------------------------------
+# Multi-user sign-in (Phase 5) – off unless EVAQ_AUTH=1
+# ---------------------------------------------------------------------------
+from . import auth as _auth  # noqa: E402
+from .auth import rbac  # noqa: E402
+from .auth.context import current_user  # noqa: E402
+
+AUTH_ON = _auth.enabled()
+auth_svc = None
+if AUTH_ON:
+    from .auth.service import AuthService
+    from .db import get_engine
+    auth_svc = AuthService(get_engine(data_dir=store.root))
+
+SESSION_COOKIE = "evaq_session"
+_UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _json_reply(status: int, detail: str, code: str = ""):
+    import json as _j
+    body = _j.dumps(dict(detail=detail, code=code) if code else dict(detail=detail)).encode()
+    return status, [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())], body
+
+
+class AuthMiddleware:
+    """Checks the session and the role for every /api request (pure ASGI, so the
+    signed-in user is visible to the endpoint through ``current_user``)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or auth_svc is None:
+            return await self.app(scope, receive, send)
+        from anyio import to_thread
+        method, path = scope["method"].upper(), scope["path"]
+        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+        token, via_cookie = None, False
+        authz = headers.get("authorization", "")
+        if authz.lower().startswith("bearer "):
+            token = authz[7:].strip()
+        else:
+            for part in headers.get("cookie", "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == SESSION_COOKIE and v:
+                    token, via_cookie = v, True
+        kind, need = rbac.rule(method, path)
+        user = await to_thread.run_sync(auth_svc.resolve, token) if token else None
+        denied = None
+        role = None
+        if kind != "public":
+            if user is None:
+                denied = _json_reply(401, "Sign in to use EVAQ", "auth_required")
+            elif via_cookie and method in _UNSAFE and headers.get("x-evaq") is None:
+                denied = _json_reply(403, "Request refused: missing X-EVAQ header (cross-site protection)", "csrf")
+            elif kind == "admin" and not user["is_admin"]:
+                denied = _json_reply(403, "Only an administrator can do this", "forbidden")
+            elif kind == "role":
+                role = await to_thread.run_sync(auth_svc.project_role, user, rbac.project_of(path))
+                if not rbac.role_at_least(role, need):
+                    denied = _json_reply(403, f"Your role here is {role}; this needs {need} or above", "forbidden")
+        if denied:
+            if user is not None:
+                await to_thread.run_sync(lambda: auth_svc.event(
+                    "api.denied", denied[2].decode()[:300], by=user, project_id=rbac.project_of(path),
+                    method=method, path=path, status=denied[0]))
+            st, hdrs, body = denied
+            await send({"type": "http.response.start", "status": st, "headers": hdrs})
+            await send({"type": "http.response.body", "body": body})
+            return
+        if user is not None:
+            user = dict(user, project_role=role or user["role"])
+        tok = current_user.set(user)
+        status = {}
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                status["code"] = msg["status"]
+            await send(msg)
+
+        try:
+            await self.app(scope, receive, _send)
+        finally:
+            current_user.reset(tok)
+            if user is not None and method in _UNSAFE and path.startswith("/api/") and kind != "public" \
+                    and not path.startswith("/api/auth/"):
+                await to_thread.run_sync(lambda: auth_svc.event(
+                    "api.change", "", by=user, project_id=rbac.project_of(path), method=method, path=path,
+                    status=status.get("code")))
+
+
+app.add_middleware(AuthMiddleware)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 MAX_UPLOAD = 150 * 1024 * 1024
 
@@ -51,6 +147,143 @@ async def _cal_err(_req, exc):
 @app.get("/api/health")
 def health():
     return dict(status="ok", engine=ENGINE_NAME, version=ENGINE_VERSION, ocr_available=ingest.ocr_available())
+
+
+# ---------------------------------------------------------------------------
+# Sign-in, users, project roles, audit log
+# ---------------------------------------------------------------------------
+
+
+def _svc():
+    if auth_svc is None:
+        raise HTTPException(404, "Sign-in is off (set EVAQ_AUTH=1 to turn it on)")
+    return auth_svc
+
+
+def _auth_call(fn, *a, **kw):
+    from .auth.passwords import PasswordPolicyError
+    from .auth.service import AuthError
+    try:
+        return fn(*a, **kw)
+    except AuthError as e:
+        raise HTTPException(e.status, str(e))
+    except PasswordPolicyError as e:
+        raise HTTPException(422, str(e))
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(max_length=120)
+    password: str = Field(max_length=500)
+
+
+class PasswordChange(BaseModel):
+    old_password: str = Field(max_length=500)
+    new_password: str = Field(max_length=500)
+
+
+class UserCreate(BaseModel):
+    username: str
+    name: str
+    role: Literal["viewer", "engineer", "checker", "approver"]
+    password: Optional[str] = None
+    email: str = ""
+    is_admin: bool = False
+    auth_provider: str = "local"
+    external_subject: Optional[str] = None
+
+
+class UserPatch(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    role: Optional[Literal["viewer", "engineer", "checker", "approver"]] = None
+    is_admin: Optional[bool] = None
+    active: Optional[bool] = None
+
+
+class PasswordReset(BaseModel):
+    new_password: str = Field(max_length=500)
+
+
+class MemberSet(BaseModel):
+    user_id: str
+    role: Optional[Literal["viewer", "engineer", "checker", "approver"]] = None  # None = use the global role
+
+
+@app.get("/api/auth/status")
+def auth_status():
+    return dict(enabled=AUTH_ON, providers=["local"] if AUTH_ON else [], user=current_user.get(),
+                roles=list(rbac.ROLES), records=store.records.kind)
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginRequest, request: Request):
+    token, user = _auth_call(_svc().login, "local", body.model_dump())
+    r = JSONResponse(dict(token=token, user=user, expires_in_hours=_svc().session_hours))
+    r.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", secure=request.url.scheme == "https",
+                 max_age=int(_svc().session_hours * 3600), path="/")
+    return r
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    authz = request.headers.get("authorization", "")
+    token = authz[7:].strip() if authz.lower().startswith("bearer ") else request.cookies.get(SESSION_COOKIE)
+    _svc().logout(token, current_user.get())
+    r = JSONResponse(dict(ok=True))
+    r.delete_cookie(SESSION_COOKIE, path="/")
+    return r
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    _svc()
+    return current_user.get()
+
+
+@app.post("/api/auth/password")
+def auth_change_password(body: PasswordChange):
+    u = current_user.get()
+    _auth_call(_svc().set_password, u["id"], body.new_password, old=body.old_password, by=u)
+    return dict(ok=True, detail="Password changed – sign in again")
+
+
+@app.get("/api/auth/users")
+def auth_users():
+    return _svc().list_users()
+
+
+@app.post("/api/auth/users")
+def auth_create_user(body: UserCreate):
+    return _auth_call(_svc().create_user, by=current_user.get(), **body.model_dump())
+
+
+@app.patch("/api/auth/users/{uid}")
+def auth_update_user(uid: str, body: UserPatch):
+    return _auth_call(_svc().update_user, uid, by=current_user.get(), **body.model_dump())
+
+
+@app.post("/api/auth/users/{uid}/password")
+def auth_reset_password(uid: str, body: PasswordReset):
+    _auth_call(_svc().set_password, uid, body.new_password, by=current_user.get())
+    return dict(ok=True)
+
+
+@app.get("/api/auth/audit")
+def auth_audit(user_id: Optional[str] = None, project_id: Optional[str] = None, limit: int = Query(500, ge=1, le=5000)):
+    return _svc().audit_log(user_id=user_id, project_id=project_id, limit=limit)
+
+
+@app.get("/api/auth/projects/{pid}/members")
+def auth_members(pid: str):
+    _404(store.get_project, pid)
+    return _svc().members(pid)
+
+
+@app.put("/api/auth/projects/{pid}/members")
+def auth_set_member(pid: str, body: MemberSet):
+    _404(store.get_project, pid)
+    _auth_call(_svc().set_member, pid, body.user_id, body.role, by=current_user.get())
+    return _svc().members(pid)
 
 
 @app.get("/api/dashboard")
@@ -169,6 +402,7 @@ def create_demo():
         location="Onshore", project_number="EVQ-DEMO-001", engineer="Process Safety",
         description="Demonstration project with escape-route drawings Rev A and Rev B."), created_at=now(), updated_at=now())
     p.settings.criteria.max_travel_time_s = 150
+    demo_escape_settings(p.settings)
     p.settings.delays.door_opening_s = 2.0
     store.save_project(p)
     store.audit(p.id, "project.create", "Demo project")
@@ -223,9 +457,21 @@ async def upload_drawing(
     data = await file.read()
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "File too large")
-    if not data[:1024].lstrip().startswith(b"%PDF"):
-        raise HTTPException(400, "File is not a PDF")
+    kind = dxf_import.sniff(data)
+    cad_info = None
+    if kind == "dwg":
+        raise HTTPException(400, dxf_import.DWG_MESSAGE)
+    if kind == "dxf":
+        try:
+            pdf_bytes, cad_info = dxf_import.dxf_to_pdf(data)
+        except dxf_import.DxfError as e:
+            raise HTTPException(400, str(e))
+    elif kind != "pdf":
+        raise HTTPException(400, "File is not a PDF or DXF")
     did = new_id("d")
+    if cad_info is not None:
+        store.save_source(pid, did, data, "source.dxf")
+        data = pdf_bytes
     path = store.save_pdf(pid, did, data)
     try:
         info = ingest.ingest(path)
@@ -236,6 +482,11 @@ async def upload_drawing(
                 parent_id=clone_from, uploaded_at=now(), page_index=info["default_page"], pages=info["pages"],
                 meta=info["meta"], calibration=info["calibration"], calibration_candidates=info["calibration_candidates"],
                 notes=notes)
+    if cad_info is not None:
+        d.source_format = "dxf"
+        d.cad_import = cad_info
+        d.calibration = dxf_import.calibration_from_import(cad_info)
+        d.calibration_candidates = []
     model = DrawingModel()
     clone_note = None
     if clone_from:
@@ -516,8 +767,180 @@ def interpret_features(pid: str, did: str):
     return res
 
 
+class AutoReq(BaseModel):
+    apply: bool = True
+    replace_previous: bool = True
+    dpi: float = 150
+    level: str = "L0"
+    connect: bool = Field(True, description="Join start / muster points to the network with access legs")
+
+
+DRAWING_SOURCES = {"detected_arrow", "detected_road", "detected_road_scan", "generated_access"}
+
+
+def _texts_for(pid, did, d, page):
+    try:
+        texts = store.get_analysis(pid, did).get("texts") or []
+    except Exception:
+        texts = []
+    if not texts:
+        texts = ingest.extract_page(page)["texts"]
+    return texts
+
+
+def _mpu_for_reading(d: Drawing) -> float:
+    if d.calibration.status in ("confirmed", "suggested") and d.calibration.metres_per_unit:
+        return d.calibration.metres_per_unit
+    raise HTTPException(409, "Set or confirm the drawing scale first – road widths, clearances and joins are judged in metres.")
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/auto")
+def interpret_auto(pid: str, did: str, req: AutoReq):
+    """One pass from plot plan to a reviewable proposal: routes or roads, obstacles, suggested start
+    and muster points, access legs and a scale cross-check. Everything is added as PROPOSED."""
+    from .models import Destination, Zone  # noqa: F401
+    from .vision import plotplan
+
+    d, doc, page = _page(pid, did)
+    mpu = _mpu_for_reading(d)
+    texts = _texts_for(pid, did, d, page)
+    is_raster = d.pages[d.page_index].is_raster
+    res = plotplan.read_plot_plan(page, texts, mpu, is_raster, dpi=req.dpi,
+                                  candidates=[c if isinstance(c, dict) else c.model_dump() for c in d.calibration_candidates],
+                                  confirmed_mpu=d.calibration.metres_per_unit if d.calibration.status == "confirmed" else None)
+    doc.close()
+    for n in res["nodes"]:
+        n["level"] = req.level
+    merged = connect = None
+    if req.apply:
+        m = store.get_model(pid, did)
+        token = f"{new_id()[:4]}"
+        if req.replace_previous:
+            m.zones = [z for z in m.zones if not (z.source.startswith("detected_") and z.status == "proposed")]
+            m.locations = [x for x in m.locations if not (x.source == "drawing" and x.status == "proposed")]
+            m.destinations = [x for x in m.destinations if not (x.source == "drawing" and x.status == "proposed")]
+        merged = merge_detected(m, res, token=token, level=req.level,
+                                replace_sources=DRAWING_SOURCES if req.replace_previous else None)
+        for i, l in enumerate(res["locations"]):
+            m.locations.append(Location(id=f"{token}L{i + 1}", name=l["name"][:60] or f"Suggested start {i + 1}", x=l["x"],
+                                        y=l["y"], level=req.level, status="proposed", source="drawing",
+                                        confidence=l["confidence"], reason=l["reason"],
+                                        review_flags=l.get("review_flags", [])))
+        for i, t in enumerate(res["destinations"]):
+            m.destinations.append(Destination(id=f"{token}D{i + 1}", name=t["name"][:60] or f"Suggested muster {i + 1}",
+                                              x=t["x"], y=t["y"], level=req.level, status="proposed", source="drawing",
+                                              confidence=t["confidence"], reason=t["reason"],
+                                              review_flags=t.get("review_flags", [])))
+        if req.connect:
+            connect = plotplan.connect_points(m, mpu, token=token + "x", level=req.level)
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        d.verified_model_version = None
+        d.drawing_read = dict(at=now(), summary=res["summary"], scale=res["scale"])
+        store.save_drawing(d)
+        store.audit(pid, "interpret.auto", f"{res['summary']} – added as PROPOSED", drawing_id=did)
+    res["summary"]["access_legs"] = connect["legs"] if connect else 0
+    return dict(summary=res["summary"], scale=res["scale"], areas=res["areas"], merged=merged, connect=connect,
+                locations=res["locations"], destinations=res["destinations"], version=d.model_version)
+
+
+class ConnectReq(BaseModel):
+    level: str = "L0"
+    which: Literal["all", "locations", "destinations"] = "all"
+    max_leg_m: float = 300.0
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/interpret/connect")
+def interpret_connect(pid: str, did: str, req: ConnectReq):
+    """(Re)build the access legs from start and muster points to the nearest one or two routes."""
+    from .vision import plotplan
+
+    d = _404(store.get_drawing, pid, did)
+    mpu = _mpu_for_reading(d)
+    m = store.get_model(pid, did)
+    res = plotplan.connect_points(m, mpu, token=f"{new_id()[:4]}x", level=req.level, which=req.which, max_leg_m=req.max_leg_m)
+    store.save_model(pid, did, m)
+    d.model_version += 1
+    d.verified_model_version = None
+    store.save_drawing(d)
+    store.audit(pid, "interpret.connect", f"{res['legs']} access legs – PROPOSED", drawing_id=did)
+    return dict(result=res, version=d.model_version)
+
+
 class PreprocessReq(BaseModel):
     dpi: float = 150
+
+
+# ---------------------------------------------------------------------------
+# Drawing check (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/verification")
+def get_verification(pid: str, did: str):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    res = verification.check(store.get_model(pid, did), d, p.settings)
+    res["version"] = d.model_version
+    return res
+
+
+class BulkReq(BaseModel):
+    action: Literal["accept", "reject", "reset"]
+    kinds: list[Literal["edges", "zones", "locations", "destinations"]] = ["edges", "zones", "locations", "destinations"]
+    min_confidence: Optional[float] = Field(None, ge=0, le=1)
+    max_confidence: Optional[float] = Field(None, ge=0, le=1)
+    rect: Optional[list[float]] = Field(None, min_length=4, max_length=4, description="x0, y0, x1, y1 in page units")
+    ids: Optional[list[str]] = None
+    only_proposed: bool = True
+    version: Optional[int] = None
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/verification/bulk")
+def bulk_review(pid: str, did: str, req: BulkReq):
+    d = _404(store.get_drawing, pid, did)
+    if req.version is not None and req.version != d.model_version:
+        raise HTTPException(409, f"Model was modified elsewhere (server version {d.model_version}). Reload first.")
+    m = store.get_model(pid, did)
+    changed = verification.bulk(m, req.action, req.kinds, req.min_confidence, req.max_confidence, req.rect, req.ids,
+                                req.only_proposed)
+    if changed["total"]:
+        store.save_model(pid, did, m)
+        d.model_version += 1
+        store.save_drawing(d)
+        filt = ", ".join(x for x in (
+            f"confidence >= {req.min_confidence}" if req.min_confidence is not None else "",
+            f"confidence < {req.max_confidence}" if req.max_confidence is not None else "",
+            "in selected area" if req.rect else "", f"{len(req.ids)} chosen" if req.ids else "") if x) or "all"
+        store.audit(pid, f"review.bulk_{req.action}", f"{changed['total']} item(s) ({filt}; {', '.join(req.kinds)})",
+                    drawing_id=did, version=d.model_version)
+    return dict(changed=changed, version=d.model_version)
+
+
+class VerifyReq(BaseModel):
+    note: str = ""
+    acknowledge_review_items: bool = False
+    version: Optional[int] = None
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/verification/verify")
+def verify_drawing(pid: str, did: str, req: VerifyReq):
+    p = _404(store.get_project, pid)
+    d = _404(store.get_drawing, pid, did)
+    if req.version is not None and req.version != d.model_version:
+        raise HTTPException(409, f"Model was modified elsewhere (server version {d.model_version}). Reload first.")
+    res = verification.check(store.get_model(pid, did), d, p.settings)
+    if not res["can_verify"]:
+        raise HTTPException(409, "Cannot mark the drawing as checked: " +
+                            "; ".join(i["message"] for i in res["issues"] if i["severity"] == "blocker"))
+    if res["needs_acknowledgement"] and not (req.acknowledge_review_items and req.note.strip()):
+        raise HTTPException(409, f"{res['issue_counts']['review']} item(s) to review. Look at them, then confirm "
+                                 "with a note that they are acceptable.")
+    verification.mark_verified(d, req.note.strip())
+    store.save_drawing(d)
+    store.audit(pid, "drawing.verify", f"Drawing check completed for model version {d.model_version}"
+                + (f" – {req.note.strip()}" if req.note.strip() else ""), drawing_id=did, version=d.model_version)
+    return dict(drawing_check=verification.gate(d, store.get_model(pid, did)))
 
 
 @app.post("/api/projects/{pid}/drawings/{did}/interpret/preprocess")
@@ -636,7 +1059,10 @@ def _ov(req) -> Overrides:
 def _run_calc(pid, did, req: CalcRequest) -> dict:
     p, d, m, s, ref = _ctx(pid, did, req.settings)
     run = calculate(m, d.calibration, s, _ov(req), ref, req.location_ids)
+    verification.apply_gate_to_run(run, verification.gate(d, m))
     run["kind"] = "calculation"
+    # immutable snapshot of exactly what was calculated (Phase 1: reports are rebuilt from this, never from the live model)
+    run["model_snapshot"] = m.model_dump()
     run["label"] = req.label or ("Closure scenario" if (req.closed_edges or req.closed_nodes or req.unavailable_destinations) else "")
     if req.save:
         store.save_run(pid, run)
@@ -684,16 +1110,282 @@ def run_heatmap(pid: str, did: str, req: HeatReq):
 def run_simulation(pid: str, did: str, req: CalcRequest):
     p, d, m, s, ref = _ctx(pid, did, req.settings)
     res = simulate(m, d.calibration, s, _ov(req))
+    g = verification.gate(d, m)
+    if g["required"] and not g["verified"]:
+        res["provisional"] = True
+        res.setdefault("warnings", []).insert(0, f"PROVISIONAL – the drawing check has not been completed for model version "
+                                                 f"{g['model_version']}.")
+    res["drawing_check"] = g
     res.update(kind="simulation", created_at=now(), drawing=ref, label=req.label,
                engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
-               summary=dict(population=res["population"], clearance_time_s=res["clearance_time_s"],
+               model_hash=model_hash(m), model_snapshot=m.model_dump(),
+               calibration=d.calibration.model_dump(), settings=s.model_dump(),
+               summary=dict(population=res["population"], evacuated=res["evacuated"],
+                            stranded=res["stranded_persons"], complete=res["complete"],
+                            provisional=res["provisional"], status=res["status"],
+                            clearance_time_s=res["clearance_time_s"],
+                            evacuated_clearance_time_s=res["evacuated_clearance_time_s"],
                             free_flow_max_s=res["free_flow_max_s"]),
                overrides=dict(closed_edges=req.closed_edges, unavailable_destinations=req.unavailable_destinations))
     if req.save:
         store.save_run(pid, res)
-        store.audit(pid, "simulation.run", f"Rev {d.revision_label}: clearance {res['clearance_time_s']} s for {res['population']} persons",
+        store.audit(pid, "simulation.run", f"Rev {d.revision_label}: {res['status']}, clearance "
+                    f"{res['clearance_time_s'] if res['complete'] else 'not given (incomplete)'} s, "
+                    f"{res['evacuated']} of {res['population']} persons evacuated",
                     drawing_id=did, run_id=res["id"])
     return res
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: hazard scenarios, ASET/RSET and uncertainty
+# ---------------------------------------------------------------------------
+class ScenarioInfo(BaseModel):
+    name: str = "Scenario"
+    description: str = ""
+    release_time_s: float = 0.0
+    weather: str = ""
+    wind_from_deg: Optional[float] = None
+    wind_label: str = ""
+    drawing_north_deg: float = 0.0
+    time_dependent: bool = True
+    destination_rule: Literal["any_time", "on_arrival"] = "any_time"
+    limits: Optional[list[ImpairmentLimit]] = None
+    mapping: Optional[CoordinateMapping] = None
+
+
+def _scenario(pid, did, sid) -> HazardScenario:
+    _404(store.get_drawing, pid, did)
+    return _404(store.get_scenario, pid, did, sid)
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios")
+def list_scenarios(pid: str, did: str):
+    _404(store.get_drawing, pid, did)
+    return store.list_scenarios(pid, did)
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios")
+def create_scenario(pid: str, did: str, info: ScenarioInfo):
+    _404(store.get_drawing, pid, did)
+    data = info.model_dump(exclude_none=True)
+    sc = HazardScenario(id=new_id("hs"), **data)
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.create", f"Scenario '{sc.name}'", drawing_id=did, scenario_id=sc.id)
+    return sc
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def get_scenario(pid: str, did: str, sid: str):
+    return _scenario(pid, did, sid)
+
+
+@app.put("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def update_scenario(pid: str, did: str, sid: str, info: ScenarioInfo):
+    sc = _scenario(pid, did, sid)
+    upd = sc.model_copy(update=info.model_dump(exclude_unset=True, exclude_none=True))
+    upd = HazardScenario.model_validate(upd.model_dump())
+    store.save_scenario(pid, did, upd)
+    store.audit(pid, "scenario.update", f"Scenario '{upd.name}' settings changed", drawing_id=did, scenario_id=sid)
+    return upd
+
+
+@app.delete("/api/projects/{pid}/drawings/{did}/scenarios/{sid}")
+def delete_scenario(pid: str, did: str, sid: str):
+    sc = _scenario(pid, did, sid)
+    store.delete_scenario(pid, did, sid)
+    store.audit(pid, "scenario.delete", f"Scenario '{sc.name}'", drawing_id=did, scenario_id=sid)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/import")
+async def import_scenario_file(pid: str, did: str, sid: str, file: UploadFile = File(...),
+                               options: str = Form("{}"), replace: bool = Form(False)):
+    import json as _json
+
+    from .hazard_import import ImportError_, ImportOptions, import_file
+
+    sc = _scenario(pid, did, sid)
+    data = await file.read()
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "File too large")
+    try:
+        opts = ImportOptions.model_validate(_json.loads(options or "{}"))
+        fps, log = import_file(file.filename or "upload", data, opts)
+    except (ImportError_, ValueError) as e:
+        raise HTTPException(422, str(e))
+    if replace:
+        sc.footprints = []
+        sc.source_files = []
+    sc.footprints += fps
+    sc.source_files.append(file.filename or "upload")
+    sc.import_log.append(dict(at=now(), file=file.filename, footprints=len(fps), messages=log))
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.import", f"Scenario '{sc.name}': {len(fps)} footprint(s) from {file.filename}",
+                drawing_id=did, scenario_id=sid)
+    return dict(scenario=sc, imported=len(fps), log=log)
+
+
+class TwoPointReq(BaseModel):
+    file_points: list[list[float]] = Field(..., min_length=2, max_length=2)
+    page_points: list[list[float]] = Field(..., min_length=2, max_length=2)
+    y_up: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/mapping/two-point")
+def scenario_two_point(pid: str, did: str, sid: str, req: TwoPointReq):
+    from .engine.hazard import solve_two_point
+
+    sc = _scenario(pid, did, sid)
+    d = store.get_drawing(pid, did)
+    mpu = calib.require_confirmed(d.calibration)
+    try:
+        sc.mapping = solve_two_point(req.file_points, req.page_points, mpu, req.y_up)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    store.save_scenario(pid, did, sc)
+    store.audit(pid, "scenario.mapping", f"Scenario '{sc.name}': two-point mapping, rotation "
+                f"{sc.mapping.rotation_deg:.2f}°, scale {sc.mapping.scale:.4f}", drawing_id=did, scenario_id=sid)
+    return sc
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/zones")
+def scenario_zones(pid: str, did: str, sid: str):
+    from .engine.hazard import HazardField
+
+    sc = _scenario(pid, did, sid)
+    d = store.get_drawing(pid, did)
+    mpu = calib.require_confirmed(d.calibration)
+    m = store.get_model(pid, did)
+    levels = {n.level for n in m.nodes} | {l.level for l in m.locations}
+    return HazardField(sc, mpu, levels).summary()
+
+
+def _gate_record(rec: dict, d, m, rows_key: str) -> None:
+    g = verification.gate(d, m)
+    rec["drawing_check"] = g
+    prov = any("provisional" in (r.get("flags") or []) for r in rec.get(rows_key) or [])
+    if g["required"] and not g["verified"]:
+        prov = True
+        rec.setdefault("warnings", []).insert(0, f"PROVISIONAL – the drawing check has not been completed for model "
+                                                 f"version {g['model_version']}.")
+        for r in rec.get(rows_key) or []:
+            for f in ("provisional", "drawing_not_checked"):
+                if f not in r.setdefault("flags", []):
+                    r["flags"].append(f)
+    elif prov:
+        rec.setdefault("warnings", []).insert(0, "PROVISIONAL – some routes rely on unverified geometry; not a final "
+                                                 "engineering result.")
+    rec["provisional"] = prov
+    if "summary" in rec:
+        rec["summary"]["provisional"] = prov
+
+
+class ScenarioRunReq(CalcRequest):
+    include_congestion: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/scenarios/{sid}/assess")
+def assess_scenario(pid: str, did: str, sid: str, req: ScenarioRunReq):
+    from .engine.scenario import assess
+
+    sc = _scenario(pid, did, sid)
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    run = assess(m, d.calibration, s, sc, _ov(req), req.include_congestion, ref)
+    _gate_record(run, d, m, "locations")
+    run.update(kind="scenario", label=req.label or f"Scenario: {sc.name}", model_snapshot=m.model_dump())
+    if req.save:
+        store.save_run(pid, run)
+        sm = run["summary"]
+        store.audit(pid, "scenario.assess", f"Rev {d.revision_label}, scenario '{sc.name}': {sm['unaffected']} "
+                    f"unaffected, {sm['rerouted']} rerouted, {sm['no_viable_route']} without a viable route",
+                    drawing_id=did, run_id=run["id"], scenario_id=sid)
+    return run
+
+
+class UncertaintyReq(CalcRequest):
+    scenario_id: Optional[str] = None
+    include_sensitivity: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/uncertainty")
+def run_uncertainty(pid: str, did: str, req: UncertaintyReq):
+    from .engine.uncertainty import run as run_unc
+
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    sc = _scenario(pid, did, req.scenario_id) if req.scenario_id else None
+    rec = run_unc(m, d.calibration, s, sc, _ov(req), ref, req.include_sensitivity)
+    _gate_record(rec, d, m, "individual")
+    rec.update(kind="uncertainty", label=req.label or ("Uncertainty" + (f" – {sc.name}" if sc else "")),
+               model_snapshot=m.model_dump())
+    if req.save:
+        store.save_run(pid, rec)
+        c = rec["clearance"]
+        store.audit(pid, "uncertainty.run", f"Rev {d.revision_label}: {rec['inputs']['iterations']} runs, clearance "
+                    f"P90 {c.get('p90')} s", drawing_id=did, run_id=rec["id"])
+    return rec
+
+
+class AgentSimReq(CalcRequest):
+    monte_carlo: bool = False
+    iterations: Optional[int] = None
+    seed: Optional[int] = None
+    compare_with_hydraulic: bool = True
+
+
+@app.post("/api/projects/{pid}/drawings/{did}/agent-simulate")
+def run_agent_simulation(pid: str, did: str, req: AgentSimReq):
+    """Agent-based simulation (Phase 5) beside the hydraulic model, optionally repeated (Monte Carlo)."""
+    from .engine.agents import run_monte_carlo, simulate_agents
+
+    p, d, m, s, ref = _ctx(pid, did, req.settings)
+    if req.seed is not None:
+        s = s.model_copy(deep=True)
+        s.agents.seed = req.seed
+    if req.iterations is not None:
+        s = s.model_copy(deep=True)
+        s.agents.iterations = max(1, min(500, req.iterations))
+    if req.monte_carlo:
+        mc = run_monte_carlo(m, d.calibration, s, _ov(req))
+        rec = mc.pop("representative")
+        rec["monte_carlo"] = mc
+    else:
+        rec = simulate_agents(m, d.calibration, s, _ov(req))
+    if req.compare_with_hydraulic:
+        h = simulate(m, d.calibration, s, _ov(req))
+        rec["hydraulic"] = dict(clearance_time_s=h["clearance_time_s"], mean_arrival_s=h["mean_arrival_s"],
+                                evacuated=h["evacuated"], complete=h["complete"],
+                                locations={x["location_id"]: x.get("congested_max_s") for x in h["locations"]})
+        if h["clearance_time_s"] and rec["clearance_time_s"]:
+            rec["hydraulic"]["difference_s"] = round(rec["clearance_time_s"] - h["clearance_time_s"], 1)
+    g = verification.gate(d, m)
+    rec["drawing_check"] = g
+    if g["required"] and not g["verified"]:
+        rec["provisional"] = True
+        rec["warnings"].insert(0, f"PROVISIONAL – the drawing check has not been completed for model version "
+                                  f"{g['model_version']}.")
+        rec["status"] = rec["status"] if rec["status"].startswith("PROVISIONAL") else "PROVISIONAL · " + rec["status"]
+    mc = rec.get("monte_carlo")
+    rec.update(kind="agent_simulation", created_at=now(), drawing=ref,
+               label=req.label or ("Agent-based simulation" + (f" ({mc['iterations']} runs)" if mc else "")),
+               engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
+               model_hash=model_hash(m), model_snapshot=m.model_dump(),
+               calibration=d.calibration.model_dump(), settings=s.model_dump(),
+               summary=dict(population=rec["population"], evacuated=rec["evacuated"],
+                            stranded=rec["stranded_persons"], complete=rec["complete"],
+                            provisional=rec["provisional"], status=rec["status"],
+                            clearance_time_s=rec["clearance_time_s"],
+                            evacuated_clearance_time_s=rec["evacuated_clearance_time_s"],
+                            p50_s=mc["clearance"]["p50"] if mc else None,
+                            p90_s=mc["clearance"]["p90"] if mc else None,
+                            p95_s=mc["clearance"]["p95"] if mc else None),
+               overrides=dict(closed_edges=req.closed_edges, unavailable_destinations=req.unavailable_destinations))
+    if req.save:
+        store.save_run(pid, rec)
+        store.audit(pid, "agent_simulation.run", f"Rev {d.revision_label}: {rec['status']}, clearance "
+                    f"{rec['clearance_time_s'] if rec['complete'] else 'not given (incomplete)'} s"
+                    + (f", P90 {mc['clearance']['p90']} s over {mc['iterations']} runs" if mc else ""),
+                    drawing_id=did, run_id=rec["id"])
+    return rec
 
 
 @app.get("/api/projects/{pid}/runs")
@@ -705,6 +1397,75 @@ def list_runs(pid: str, drawing_id: Optional[str] = None, kind: Optional[str] = 
 @app.get("/api/projects/{pid}/runs/{rid}")
 def get_run(pid: str, rid: str):
     return _404(store.get_run, pid, rid)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: 3D plant view and video export
+# ---------------------------------------------------------------------------
+def _scene_for(pid: str, did: str, m: DrawingModel, cal: Calibration, scenario_id: Optional[str]) -> dict:
+    from .engine import video
+    from .engine.scene3d import build_scene
+
+    mpu = calib.require_confirmed(cal)
+    sc = _scenario(pid, did, scenario_id) if scenario_id else None
+    scene = build_scene(m, mpu, sc)
+    scene["video_export_available"] = video.ffmpeg_path() is not None
+    return scene
+
+
+@app.get("/api/projects/{pid}/drawings/{did}/scene3d")
+def drawing_scene3d(pid: str, did: str, scenario_id: Optional[str] = None):
+    """3D scene of the current drawing model (metres), optionally with a hazard scenario's zones."""
+    d = _404(store.get_drawing, pid, did)
+    return _scene_for(pid, did, store.get_model(pid, did), d.calibration, scenario_id)
+
+
+def _agent_run(pid: str, rid: str) -> dict:
+    rec = _404(store.get_run, pid, rid)
+    if rec.get("kind") != "agent_simulation":
+        raise HTTPException(400, "3D playback needs an agent-based simulation run")
+    if not rec.get("model_snapshot") or not rec.get("calibration"):
+        raise HTTPException(400, "This run has no model snapshot to draw")
+    return rec
+
+
+@app.get("/api/projects/{pid}/runs/{rid}/scene3d")
+def run_scene3d(pid: str, rid: str, scenario_id: Optional[str] = None):
+    """3D scene of the model exactly as it was when the agent run was made (the run's own snapshot)."""
+    rec = _agent_run(pid, rid)
+    m = DrawingModel.model_validate(rec["model_snapshot"])
+    cal = Calibration.model_validate(rec["calibration"])
+    scene = _scene_for(pid, rec["drawing"]["id"], m, cal, scenario_id)
+    scene["run_id"] = rid
+    return scene
+
+
+@app.get("/api/projects/{pid}/runs/{rid}/video")
+def run_video(pid: str, rid: str, format: str = "mp4", speed: Optional[float] = None,
+              scenario_id: Optional[str] = None, fps: int = 20, width: int = 1280, height: int = 720):
+    """Headless video (MP4 or WebM) of an agent run's playback, drawn on the server with ffmpeg."""
+    from .engine import video
+
+    rec = _agent_run(pid, rid)
+    if format not in ("mp4", "webm"):
+        raise HTTPException(400, "format must be mp4 or webm")
+    fps = max(5, min(30, fps))
+    width, height = max(320, min(1920, width)), max(240, min(1080, height))
+    m = DrawingModel.model_validate(rec["model_snapshot"])
+    cal = Calibration.model_validate(rec["calibration"])
+    scene = _scene_for(pid, rec["drawing"]["id"], m, cal, scenario_id)
+    title = f"Rev {rec['drawing'].get('revision_label', '')} · {rec.get('label', '')}"
+    try:
+        data = video.render_video(scene, rec, format, speed, fps, width, height, title=title)
+    except video.VideoUnavailable as exc:
+        raise HTTPException(501, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    store.audit(pid, "agent_simulation.video", f"{format.upper()} export of run {rid}"
+                + (f" with scenario {scenario_id}" if scenario_id else ""), drawing_id=rec["drawing"]["id"], run_id=rid)
+    fn = f"evaq-run-{rid}.{format}"
+    return Response(data, media_type="video/mp4" if format == "mp4" else "video/webm",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 # ---------------------------------------------------------------------------
@@ -775,6 +1536,10 @@ def approve(pid: str, did: str):
     p = _404(store.get_project, pid)
     d = _404(store.get_drawing, pid, did)
     calib.require_confirmed(d.calibration)
+    g = verification.gate(d, store.get_model(pid, did))
+    if g["required"] and not g["verified"]:
+        raise HTTPException(409, "This revision was read automatically from the drawing. Complete the drawing check "
+                                 "for the current model version before approving it.")
     for o in store.list_drawings(pid):
         if o.id != did and o.status == "approved":
             o.status = "superseded"
@@ -799,26 +1564,111 @@ def approve(pid: str, did: str):
 # ---------------------------------------------------------------------------
 
 
-def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
+def _check_record(rec: dict, what: str) -> None:
+    if rec.get("content_hash") and not verify_run(rec):
+        raise HTTPException(409, f"{what} {rec.get('id')} has been altered since it was saved – it cannot be reported")
+
+
+def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, pin: Optional[ReportRevision] = None):
+    """Assemble a report strictly from one calculation run and the records that belong to it.
+
+    * A report for drawing X may only use a calculation run of drawing X
+      (run_id alone selects the run's own drawing).
+    * A simulation is only included when it belongs to the same drawing and was
+      made from the same model (same model hash) as the run.
+    * Drawings, network images and the heatmap are rebuilt from the run's own
+      model snapshot, settings and calibration – never from the live model – so
+      a report on a stored run always shows what was calculated.
+    """
     p = _404(store.get_project, pid)
-    did = drawing_id or p.active_drawing_id
+    if pin is not None:  # an issued report revision fixes every record it was raised on
+        drawing_id, run_id, comparison_id, simulation_id = pin.drawing_id, pin.run_id, pin.comparison_id, pin.simulation_id
+    run = _404(store.get_run, pid, run_id) if run_id else None
+    if run is not None and run.get("kind", "calculation") != "calculation":
+        raise HTTPException(409, f"Run {run_id} is a {run.get('kind')} record, not a calculation run")
+    did = drawing_id or (run["drawing"].get("id") if run else None) or p.active_drawing_id
     if not did:
         raise HTTPException(400, "No drawing")
     d = _404(store.get_drawing, pid, did)
-    run = _404(store.get_run, pid, run_id) if run_id else store.latest_run(pid, did)
+    if run is not None and run["drawing"].get("id") != did:
+        raise HTTPException(
+            409,
+            f"Calculation run {run['id']} belongs to drawing Rev {run['drawing'].get('revision_label')} "
+            f"({run['drawing'].get('id')}), not Rev {d.revision_label} ({did}). A report must use a run of its own revision.",
+        )
+    current_hash = model_hash(store.get_model(pid, did))
     if run is None:
-        run = _run_calc(pid, did, CalcRequest(label="Report"))
-    sim = _404(store.get_run, pid, simulation_id) if simulation_id else store.latest_run(pid, did, "simulation")
+        run = store.latest_run(pid, did)
+        if run is not None and run.get("model_hash") != current_hash:
+            run = None  # latest run is stale – the model changed after it was calculated
+        if run is None:
+            run = _run_calc(pid, did, CalcRequest(label="Report"))
+    _check_record(run, "Calculation run")
+    if run.get("model_snapshot") is not None:
+        m = DrawingModel.model_validate(run["model_snapshot"])
+    elif run.get("model_hash") == current_hash:
+        m = store.get_model(pid, did)
+    else:
+        raise HTTPException(409, f"Run {run['id']} has no stored model snapshot and the drawing model has changed since "
+                                 "it was calculated – re-run the calculation to report it")
+    notes: list[str] = []
+    if simulation_id:
+        sim = _404(store.get_run, pid, simulation_id)
+        if sim.get("kind") != "simulation":
+            raise HTTPException(409, f"Record {simulation_id} is not a simulation")
+        if sim["drawing"].get("id") != did:
+            raise HTTPException(409, f"Simulation {sim['id']} belongs to drawing Rev {sim['drawing'].get('revision_label')}, "
+                                     f"not Rev {d.revision_label} – it cannot be included in this report")
+        if sim.get("model_hash") and sim["model_hash"] != run["model_hash"]:
+            raise HTTPException(409, f"Simulation {sim['id']} was made from a different model version than calculation run "
+                                     f"{run['id']} – re-run the simulation for this run")
+    elif pin is not None:
+        sim = None
+    else:
+        sim = store.latest_run(pid, did, "simulation")
+        if sim is not None and sim.get("model_hash") != run["model_hash"]:
+            notes.append("The latest simulation for this drawing was made from a different model version and is not included.")
+            sim = None
+    if sim is not None:
+        _check_record(sim, "Simulation")
     cmp = _404(store.get_comparison, pid, comparison_id) if comparison_id else None
-    if cmp is None:
+    if cmp is not None and did not in (cmp["revised"]["id"], cmp["base"]["id"]):
+        raise HTTPException(409, f"Comparison {comparison_id} does not involve drawing Rev {d.revision_label}")
+    if cmp is None and pin is None:
         for c in store.list_comparisons(pid):
             if c["revised"]["id"] == did or c["base"]["id"] == did:
                 cmp = store.get_comparison(pid, c["id"])
                 break
-    m = store.get_model(pid, did)
+    # Phase 4: latest scenario assessment per scenario and latest uncertainty run, only when made from the
+    # same drawing and the same model version as the calculation run.
+    scenario_runs, seen = [], set()
+    scenario_metas = ([{"id": i} for i in pin.scenario_run_ids] if pin is not None
+                      else store.list_runs(pid, did, "scenario"))
+    for meta in scenario_metas:
+        rec = _404(store.get_run, pid, meta["id"])
+        sid = (rec.get("scenario") or {}).get("id")
+        if sid in seen:
+            continue
+        seen.add(sid)
+        if rec.get("model_hash") != run["model_hash"]:
+            notes.append(f"Scenario run {rec['id']} was made from a different model version and is not included.")
+            continue
+        _check_record(rec, "Scenario run")
+        scenario_runs.append(rec)
+    unc = None
+    unc_metas = (([{"id": pin.uncertainty_run_id}] if pin.uncertainty_run_id else []) if pin is not None
+                 else store.list_runs(pid, did, "uncertainty"))
+    for meta in unc_metas:
+        rec = _404(store.get_run, pid, meta["id"])
+        if rec.get("model_hash") != run["model_hash"]:
+            notes.append(f"Uncertainty run {rec['id']} was made from a different model version and is not included.")
+            break
+        _check_record(rec, "Uncertainty run")
+        unc = rec
+        break
     hm = None
     try:
-        hm = heatmap(m, d.calibration, p.settings)
+        hm = heatmap(m, Calibration.model_validate(run["calibration"]), Settings.model_validate(run["settings"]))
     except calib.CalibrationError:
         pass
     cbase = None
@@ -827,35 +1677,300 @@ def _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id):
             cbase = store.get_drawing(pid, cmp["base"]["id"])
         except KeyError:
             cbase = None
+    basis = dict(
+        drawing_id=did, revision_label=run["drawing"].get("revision_label", d.revision_label),
+        run_id=run["id"], run_content_hash=run.get("content_hash"), model_hash=run["model_hash"],
+        simulation_id=sim["id"] if sim else None, simulation_content_hash=sim.get("content_hash") if sim else None,
+        model_snapshot="stored with run" if run.get("model_snapshot") is not None else "live model (hash verified)",
+        scenario_run_ids=[r["id"] for r in scenario_runs], uncertainty_run_id=unc["id"] if unc else None,
+        notes=notes,
+    )
+    if pin is not None:
+        if any(r.get("model_hash") != run["model_hash"] for r in scenario_runs + ([unc] if unc else [])) or \
+                len(scenario_runs) != len(pin.scenario_run_ids) or bool(unc) != bool(pin.uncertainty_run_id):
+            raise HTTPException(409, f"Report revision {pin.revision}: a pinned record no longer matches the calculation run")
     return dict(project=p, drawing=d, model=m, run=run, simulation=sim, comparison=cmp, heatmap=hm,
-                pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60),
+                scenario_runs=scenario_runs, uncertainty=unc,
+                pdf_path=store.pdf_path(pid, did), audit=store.read_audit(pid, 60), report_basis=basis,
                 comparison_png=str(store.comparison_png(pid, cmp["id"])) if cmp else None,
                 comparison_base_pdf=store.pdf_path(pid, cbase.id) if cbase else None,
                 comparison_base_page=cbase.page_index if cbase else 0)
 
 
+def _report_name(ctx, ext: str) -> str:
+    rev = ctx["report_basis"]["revision_label"]
+    rr = ctx.get("report_revision")
+    if rr is not None and ctx["document_control"].document_number:
+        return f"{_safe_name(ctx['document_control'].document_number)}_Rev{_safe_name(rr.revision)}.{ext}"
+    return f"EVAQ_{ctx['project'].info.project_number or ctx['project'].id}_Rev{rev}_{ctx['run']['id']}.{ext}"
+
+
+def _safe_name(s: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:80] or "report"
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: document control – branding, report revisions, prepared/checked/approved, registers
+# ---------------------------------------------------------------------------
+
+from .models import ActionItem, Branding, DocumentControl, ReferenceItem, Signoff  # noqa: E402
+from .reports import content as report_content  # noqa: E402
+
+
+def _find_rev(dc: DocumentControl, rev: str) -> ReportRevision:
+    for r in dc.revisions:
+        if r.revision == rev:
+            return r
+    raise HTTPException(404, f"Report revision {rev} not found")
+
+
+def _doc_ctx(pid, drawing_id=None, run_id=None, comparison_id=None, simulation_id=None, revision: Optional[str] = None,
+             check_snapshot: bool = True):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    pin = _find_rev(dc, revision) if revision else None
+    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, pin)
+    ctx["document_control"] = dc
+    ctx["report_revision"] = pin
+    lp = store.logo_path(pid, dc.branding.logo_file) if dc.branding.logo_file else None
+    ctx["logo_path"] = str(lp) if lp and lp.exists() else None
+    if pin is not None and check_snapshot:
+        now_hash = report_content.snapshot_hash(report_content.snapshot_of(ctx))
+        if now_hash != pin.snapshot_hash:
+            raise HTTPException(409, f"Report revision {pin.revision} no longer matches the records it was raised on "
+                                     "(a record has changed) – raise a new revision")
+    return ctx
+
+
+class DocumentControlUpdate(BaseModel):
+    document_number: Optional[str] = None
+    document_title: Optional[str] = None
+    company_name: Optional[str] = None
+    primary_color: Optional[str] = None
+    accent_color: Optional[str] = None
+    footer_text: Optional[str] = None
+    actions: Optional[list[ActionItem]] = None
+    references: Optional[list[ReferenceItem]] = None
+    assumptions: Optional[list[str]] = None
+
+
+@app.get("/api/projects/{pid}/document")
+def get_document_control(pid: str):
+    _404(store.get_project, pid)
+    return store.get_document_control(pid)
+
+
+@app.put("/api/projects/{pid}/document")
+def put_document_control(pid: str, body: DocumentControlUpdate):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    upd = body.model_dump(exclude_unset=True)
+    b = dc.branding.model_dump()
+    for k in ("company_name", "primary_color", "accent_color", "footer_text"):
+        if k in upd:
+            b[k] = upd.pop(k)
+    try:
+        dc.branding = Branding.model_validate(b)
+    except Exception as e:
+        raise HTTPException(422, f"Branding: {e}")
+    if "actions" in upd:
+        ids = [a["id"] for a in upd["actions"]]
+        if len(set(ids)) != len(ids):
+            raise HTTPException(422, "Action IDs must be unique")
+    data = dc.model_dump()
+    data.update(upd)
+    dc = DocumentControl.model_validate(data)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.update", ", ".join(sorted(body.model_dump(exclude_unset=True))))
+    return dc
+
+
+@app.post("/api/projects/{pid}/document/logo")
+async def upload_logo(pid: str, file: UploadFile = File(...)):
+    _404(store.get_project, pid)
+    data = await file.read()
+    if len(data) > 2 * 1024 * 1024:
+        raise HTTPException(413, "Logo larger than 2 MB")
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    elif data[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    else:
+        raise HTTPException(400, "Logo must be a PNG or JPEG image")
+    dc = store.get_document_control(pid)
+    dc.branding.logo_file = store.save_logo(pid, data, ext)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.logo", f"{file.filename} ({len(data)} bytes)")
+    return dc
+
+
+@app.get("/api/projects/{pid}/document/logo")
+def get_logo(pid: str):
+    dc = store.get_document_control(pid)
+    if not dc.branding.logo_file:
+        raise HTTPException(404, "No logo")
+    f = store.logo_path(pid, dc.branding.logo_file)
+    return FileResponse(f)
+
+
+@app.delete("/api/projects/{pid}/document/logo")
+def delete_logo(pid: str):
+    dc = store.get_document_control(pid)
+    dc.branding.logo_file = None
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.logo", "removed")
+    return dc
+
+
+class RevisionRequest(BaseModel):
+    revision: str
+    purpose: str = "Issued for review"
+    drawing_id: Optional[str] = None
+    run_id: Optional[str] = None
+    simulation_id: Optional[str] = None
+    comparison_id: Optional[str] = None
+
+
+@app.post("/api/projects/{pid}/document/revisions")
+def create_report_revision(pid: str, body: RevisionRequest):
+    _404(store.get_project, pid)
+    dc = store.get_document_control(pid)
+    label = body.revision.strip()
+    if not label or len(label) > 8:
+        raise HTTPException(422, "Revision label must be 1 to 8 characters")
+    if any(r.revision == label for r in dc.revisions):
+        raise HTTPException(409, f"Report revision {label} already exists – use a new revision label")
+    open_ = [r.revision for r in dc.revisions if r.status not in ("approved", "superseded")]
+    if open_:
+        raise HTTPException(409, f"Report revision {open_[0]} is still in review – approve it before raising another")
+    ctx = _report_ctx(pid, body.drawing_id, body.run_id, body.comparison_id, body.simulation_id)
+    snap = report_content.snapshot_of(ctx)
+    rr = ReportRevision(
+        revision=label, purpose=body.purpose, drawing_id=ctx["drawing"].id, run_id=ctx["run"]["id"],
+        simulation_id=ctx["simulation"]["id"] if ctx.get("simulation") else None,
+        comparison_id=ctx["comparison"]["id"] if ctx.get("comparison") else None,
+        scenario_run_ids=[r["id"] for r in ctx.get("scenario_runs") or []],
+        uncertainty_run_id=ctx["uncertainty"]["id"] if ctx.get("uncertainty") else None,
+        snapshot=snap, snapshot_hash=report_content.snapshot_hash(snap), created_at=now())
+    dc.revisions.append(rr)
+    store.save_document_control(pid, dc)
+    store.audit(pid, "document.revision", f"Report Rev {label} raised on run {rr.run_id} (snapshot {rr.snapshot_hash[:12]})")
+    return rr
+
+
+class SignRequest(BaseModel):
+    step: Literal["prepare", "check", "approve", "return"]
+    name: str = ""
+    comment: str = ""
+
+
+SIGN_ORDER = {"prepare": ("draft", "prepared"), "check": ("prepared", "checked"), "approve": ("checked", "approved")}
+
+
+def _sign_revision(pid: str, rev: str, body: SignRequest, user=None) -> ReportRevision:
+    dc = store.get_document_control(pid)
+    rr = _find_rev(dc, rev)
+    name = (user["name"] if user is not None else body.name).strip()
+    if not name:
+        raise HTTPException(422, "A name is required to sign")
+    if rr.status in ("approved", "superseded"):
+        raise HTTPException(409, f"Report revision {rev} is {rr.status} and cannot be changed – raise a new revision")
+    _doc_ctx(pid, revision=rev)  # the pinned records must be unchanged before anyone signs
+    so = Signoff(name=name, at=now(), comment=body.comment, user_id=(user or {}).get("id"))
+    if body.step == "return":
+        if rr.status == "draft":
+            raise HTTPException(409, "Nothing to return – the revision has not been prepared")
+        rr.returned.append(so)
+        rr.prepared = rr.checked = None
+        rr.status = "draft"
+    else:
+        need, to = SIGN_ORDER[body.step]
+        if rr.status != need:
+            raise HTTPException(409, f"Cannot {body.step}: revision {rev} is {rr.status}, it must be {need} first")
+        key = lambda s: (s.user_id or s.name.strip().lower()) if s else None  # noqa: E731
+        me = so.user_id or name.lower()
+        if body.step == "check" and key(rr.prepared) == me:
+            raise HTTPException(409, "The checker must be a different person from the preparer")
+        if body.step == "approve" and key(rr.prepared) == me:
+            raise HTTPException(409, "The approver must be a different person from the preparer")
+        setattr(rr, {"prepare": "prepared", "check": "checked", "approve": "approved"}[body.step], so)
+        rr.status = to
+        if to == "approved":
+            for o in dc.revisions:
+                if o is not rr and o.status == "approved":
+                    o.status = "superseded"
+    store.save_document_control(pid, dc)
+    store.audit(pid, f"document.{body.step}", f"Report Rev {rev}: {name}" + (f" – {body.comment}" if body.comment else ""))
+    return rr
+
+
+@app.post("/api/projects/{pid}/document/revisions/{rev}/sign")
+def sign_report_revision(pid: str, rev: str, body: SignRequest):
+    user = current_user.get()
+    if user is not None:
+        need = rbac.SIGN_STEP_ROLE[body.step]
+        if not rbac.role_at_least(user["project_role"], need):
+            raise HTTPException(403, f"Your role here is {user['project_role']}; to {body.step} a revision you need "
+                                     f"{need} or above")
+    return _sign_revision(pid, rev, body, user)
+
+
+@app.get("/api/projects/{pid}/document/findings")
+def document_findings(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                      revision: Optional[str] = None):
+    ctx = _doc_ctx(pid, drawing_id, run_id, revision=revision)
+    return report_content.findings(ctx)
+
+
 @app.get("/api/projects/{pid}/reports/pdf")
 def report_pdf(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
-               comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+               comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
     from .reports.pdf_report import build_pdf
 
-    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
     data = build_pdf(ctx)
-    store.audit(pid, "report.pdf", f"Rev {ctx['drawing'].revision_label}, run {ctx['run']['id']}")
-    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.pdf"
+    store.audit(pid, "report.pdf", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", simulation {ctx['simulation']['id']}" if ctx["simulation"] else "")
+                + (f", report Rev {revision}" if revision else ""))
+    fn = _report_name(ctx, "pdf")
     return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 @app.get("/api/projects/{pid}/reports/xlsx")
 def report_xlsx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
-                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None):
+                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
     from .reports.tables import build_xlsx
 
-    ctx = _report_ctx(pid, drawing_id, run_id, comparison_id, simulation_id)
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
     data = build_xlsx(ctx)
-    fn = f"EVAQ_{ctx['project'].info.project_number or pid}_Rev{ctx['drawing'].revision_label}.xlsx"
+    store.audit(pid, "report.xlsx", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", report Rev {revision}" if revision else ""))
+    fn = _report_name(ctx, "xlsx")
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/projects/{pid}/reports/docx")
+def report_docx(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                comparison_id: Optional[str] = None, simulation_id: Optional[str] = None, revision: Optional[str] = None):
+    from .reports.docx_report import build_docx
+
+    ctx = _doc_ctx(pid, drawing_id, run_id, comparison_id, simulation_id, revision)
+    data = build_docx(ctx)
+    store.audit(pid, "report.docx", f"Rev {ctx['report_basis']['revision_label']}, run {ctx['run']['id']}"
+                + (f", report Rev {revision}" if revision else ""))
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{_report_name(ctx, "docx")}"'})
+
+
+@app.get("/api/projects/{pid}/reports/plan.png")
+def report_plan_png(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str] = None,
+                    revision: Optional[str] = None, dpi: float = 200):
+    if not 72 <= dpi <= 400:
+        raise HTTPException(422, "dpi must be between 72 and 400")
+    ctx = _doc_ctx(pid, drawing_id, run_id, None, None, revision)
+    return Response(report_content.plan_png(ctx, dpi), media_type="image/png",
+                    headers={"Content-Disposition": f'attachment; filename="{_report_name(ctx, "png")}"'})
 
 
 @app.get("/api/projects/{pid}/reports/csv")
@@ -863,7 +1978,7 @@ def report_csv(pid: str, drawing_id: Optional[str] = None, run_id: Optional[str]
     from .reports.tables import build_csv
 
     ctx = _report_ctx(pid, drawing_id, run_id, None, None)
-    fn = f"EVAQ_results_Rev{ctx['drawing'].revision_label}.csv"
+    fn = f"EVAQ_results_Rev{ctx['report_basis']['revision_label']}_{ctx['run']['id']}.csv"
     return Response(build_csv(ctx["run"]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 

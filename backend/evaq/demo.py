@@ -6,7 +6,7 @@ import math
 
 import pymupdf as fitz
 
-from .models import Destination, DrawingModel, Edge, Level, Location, Node, Zone
+from .models import Area, CriteriaSet, Destination, DrawingModel, Edge, Level, Location, Node, Zone
 
 A3 = (1190.55, 841.89)
 SCALE = 500  # 1:500 @ A3
@@ -223,7 +223,38 @@ def demo_model(rev: str = "A") -> DrawingModel:
         Destination(id="MP1", name="Primary Muster Point", x=960, y=400, category="primary_muster", capacity=40),
         Destination(id="MP2", name="Secondary Assembly Point", x=mp2[0], y=mp2[1], category="secondary_muster", capacity=30),
     ]
+    areas = [
+        Area(id="A-COMP", name="Compressor house", category="building",
+             points=[[170, 90], [230, 90], [230, 265], [170, 265]], criteria_id=None),
+        Area(id="A-PUMP", name="Pump house", category="process",
+             points=[[650, 205], [710, 205], [710, 260], [650, 260]]),
+        Area(id="A-PR", name="Pipe rack platform", category="platform", level="L1",
+             points=[[330, 305], [465, 305], [465, 335], [330, 335]]),
+    ]
     return DrawingModel(
         levels=[Level(id="L0", name="Grade", elevation_m=0.0), Level(id="L1", name="Pipe rack platform", elevation_m=6.0)],
-        nodes=nodes, edges=edges, zones=zones, locations=locations, destinations=destinations,
+        nodes=nodes, edges=edges, zones=zones, locations=locations, destinations=destinations, areas=areas,
     )
+
+
+EXAMPLE_BASIS = ("Example values for the demo only – user input, not a regulatory value. "
+                 "Replace with the project's basis of design.")
+
+
+def demo_criteria_sets() -> list[CriteriaSet]:
+    """Example acceptance criteria for the demo project (user inputs, not regulatory values)."""
+    return [
+        CriteriaSet(id="EX-OUTDOOR", name="Example – outdoor process area", basis=EXAMPLE_BASIS,
+                    max_travel_time_s=150, max_dead_end_m=30, max_common_path_m=60),
+        CriteriaSet(id="EX-BUILDING", name="Example – occupied building", basis=EXAMPLE_BASIS,
+                    max_travel_time_s=150, max_dead_end_m=15, max_common_path_m=30, min_door_width_m=0.9),
+        CriteriaSet(id="EX-ELEVATED", name="Example – elevated platform", basis=EXAMPLE_BASIS,
+                    max_travel_time_s=150, max_dead_end_m=15, min_independent_routes=2, min_route_width_m=0.8),
+    ]
+
+
+def demo_escape_settings(settings) -> None:
+    settings.escape.criteria_sets = demo_criteria_sets()
+    settings.escape.area_category_criteria = {"building": "EX-BUILDING", "platform": "EX-ELEVATED",
+                                              "pipe_rack": "EX-ELEVATED"}
+    settings.escape.default_criteria_id = "EX-OUTDOOR"

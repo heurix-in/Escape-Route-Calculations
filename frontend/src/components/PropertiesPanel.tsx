@@ -2,12 +2,13 @@ import { CheckCircle2, Trash2, XCircle } from "lucide-react";
 import type { ReactNode } from "react";
 import { edgePolyline, polyLen } from "../lib/geom";
 import { useStore } from "../lib/store";
-import type { Destination, Edge, Location, Node, Zone } from "../lib/types";
+import type { Area, Destination, Edge, Location, Node, Zone } from "../lib/types";
 import { Badge, Button, Field, Input, NumInput, Select, Toggle } from "./ui";
 
 const EDGE_KINDS = ["walkway", "corridor", "platform", "road", "exit_route", "door_passage", "ramp", "stair", "ladder"];
 const NODE_TYPES = ["junction", "door", "gate", "exit", "stair_landing", "ladder_landing", "access"];
-const ZONE_KINDS = ["obstacle", "restricted", "walkable_confirmed", "walkable_proposed", "unclassified"];
+const ZONE_KINDS = ["obstacle", "restricted", "wall", "building", "walkable_confirmed", "walkable_proposed", "unclassified"];
+const AREA_CATS = ["process", "utility", "tank_farm", "building", "platform", "pipe_rack", "jetty", "other"];
 const DEST_CATS = ["primary_muster", "secondary_muster", "temporary_refuge", "safe_area", "assembly_area"];
 
 export default function PropertiesPanel({ empty }: { empty?: ReactNode }) {
@@ -22,6 +23,7 @@ export default function PropertiesPanel({ empty }: { empty?: ReactNode }) {
       if (selection.type === "node") { m.nodes = m.nodes.filter((n) => n.id !== selection.id); m.edges = m.edges.filter((e) => e.a !== selection.id && e.b !== selection.id); }
       if (selection.type === "edge") m.edges = m.edges.filter((e) => e.id !== selection.id);
       if (selection.type === "zone") m.zones = m.zones.filter((z) => z.id !== selection.id);
+      if (selection.type === "area") m.areas = (m.areas || []).filter((z) => z.id !== selection.id);
       if (selection.type === "location") m.locations = m.locations.filter((z) => z.id !== selection.id);
       if (selection.type === "destination") m.destinations = m.destinations.filter((z) => z.id !== selection.id);
     });
@@ -101,7 +103,40 @@ export default function PropertiesPanel({ empty }: { empty?: ReactNode }) {
           <Field label="Level"><Select value={z.level} onChange={(v) => up((x) => { x.level = v; })} options={levels} /></Field>
         </div>
         <Field label="Label"><Input value={z.label} onChange={(ev) => up((x) => { x.label = ev.target.value; })} /></Field>
-        <p className="text-[11px] text-slate-500">{z.points.length} vertices · source {z.source}. Obstacle and restricted zones block access legs; walkable (confirmed) zones define verified walkable area.</p>
+        <p className="text-[11px] text-slate-500">{z.points.length} vertices · source {z.source}. Obstacle and restricted zones block access legs. Walls (open line) and building outlines (closed) block access legs except at door nodes on them. Walkable (confirmed) zones define verified walkable area.</p>
+      </div>
+    );
+  }
+  if (selection.type === "area") {
+    const a = (model.areas || []).find((x) => x.id === selection.id);
+    if (!a) return null;
+    const up = (f: (x: Area) => void) => edit((m) => f((m.areas || []).find((x) => x.id === a.id)!));
+    const sets = project?.settings.escape?.criteria_sets || [];
+    return (
+      <div className="space-y-2.5">
+        {header("Occupied area")}
+        <Field label="Area name"><Input value={a.name} onChange={(ev) => up((x) => { x.name = ev.target.value; })} /></Field>
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="Category"><Select value={a.category} onChange={(v) => up((x) => { x.category = v as any; })} options={AREA_CATS} /></Field>
+          <Field label="Level"><Select value={a.level} onChange={(v) => up((x) => { x.level = v; })} options={levels} /></Field>
+          <Field label="Personnel" hint="counted at the area's destination"><NumInput value={a.personnel} step={1} min={0} onChange={(v) => up((x) => { x.personnel = Math.max(0, Math.round(v || 0)); })} /></Field>
+          <Field label="Person category"><Select value={a.person_category} onChange={(v) => up((x) => { x.person_category = v; })} options={profiles.length ? profiles : ["normal"]} /></Field>
+        </div>
+        <Field label="Acceptance criteria" hint="blank = use the category default">
+          <Select value={a.criteria_id || ""} onChange={(v) => up((x) => { x.criteria_id = v || null; })}
+            options={[{ value: "", label: "— category / project default —" }, ...sets.map((c) => ({ value: c.id, label: c.name }))]} />
+        </Field>
+        <Field label="Assigned destination" hint="used when destination mode = assigned">
+          <Select value={a.assigned_destination || ""} onChange={(v) => up((x) => { x.assigned_destination = v || null; })}
+            options={[{ value: "", label: "— nearest valid —" }, ...model.destinations.map((d) => ({ value: d.id, label: d.name }))]} />
+        </Field>
+        <div className="flex flex-wrap gap-4">
+          <Toggle checked={a.occupied} onChange={(v) => up((x) => { x.occupied = v; })} label="Occupied (analyse)" />
+          <Toggle checked={a.sample_corners} onChange={(v) => up((x) => { x.sample_corners = v; })} label="Test corners" />
+          <Toggle checked={a.sample_grid} onChange={(v) => up((x) => { x.sample_grid = v; })} label="Test interior grid" />
+        </div>
+        <Field label="Notes"><Input value={a.notes} onChange={(ev) => up((x) => { x.notes = ev.target.value; })} /></Field>
+        <p className="text-[11px] text-slate-500">{a.points.length} vertices. The calculation tests points along walkways, at corners and on a grid inside this area and reports the farthest one.</p>
       </div>
     );
   }
@@ -119,6 +154,10 @@ export default function PropertiesPanel({ empty }: { empty?: ReactNode }) {
           <Field label="Level / floor"><Select value={l.level} onChange={(v) => up((x) => { x.level = v; })} options={levels} /></Field>
           <Field label="Start delay (s)" hint="staggered evacuation"><NumInput value={l.start_delay_s} onChange={(v) => up((x) => { x.start_delay_s = v || 0; })} /></Field>
         </div>
+        <Field label="Acceptance criteria" hint="blank = area / category / project default">
+          <Select value={l.criteria_id || ""} onChange={(v) => up((x) => { x.criteria_id = v || null; })}
+            options={[{ value: "", label: "— inherited —" }, ...(project?.settings.escape?.criteria_sets || []).map((c) => ({ value: c.id, label: c.name }))]} />
+        </Field>
         <Field label="Assigned destination" hint="used when destination mode = assigned">
           <Select value={l.assigned_destination || ""} onChange={(v) => up((x) => { x.assigned_destination = v || null; })}
             options={[{ value: "", label: "— nearest valid —" }, ...model.destinations.map((d) => ({ value: d.id, label: d.name }))]} />

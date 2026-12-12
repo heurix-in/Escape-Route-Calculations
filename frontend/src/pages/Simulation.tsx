@@ -44,11 +44,17 @@ export default function Simulation() {
     <NeedDrawing>
       <PageHeader title="Evacuation Simulation" subtitle="Population evacuation with congestion: speed–density relation, specific-flow capacity of walkways, stairs and doors, queues and merging streams."
         actions={<Button variant="primary" icon={<Play size={14} />} onClick={run}>Run simulation</Button>} />
+      {sim && (sim.provisional || sim.complete === false) && (
+        <div className="flex flex-wrap gap-2 mb-3">
+          {sim.provisional && <Badge tone="warn">Provisional – unverified geometry or connection</Badge>}
+          {sim.complete === false && <Badge tone="bad">{`Incomplete evacuation – ${sim.evacuated} of ${sim.population} evacuated`}</Badge>}
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
-        <Stat label="Population" value={sim?.population ?? "–"} icon={<Users size={14} />} hint={sim?.excluded_persons ? `${sim.excluded_persons} without route` : undefined} />
+        <Stat label="Population" value={sim?.population ?? "–"} icon={<Users size={14} />} hint={sim ? `${sim.evacuated} evacuated${sim.stranded_persons ?? sim.excluded_persons ? ` · ${sim.stranded_persons ?? sim.excluded_persons} without route` : ""}` : undefined} />
         <Stat label="1 · Max individual free-flow" value={fmt(sim?.free_flow_max_s, 0)} unit="s" icon={<Clock size={14} />} />
         <Stat label="2 · Mean arrival with congestion" value={fmt(sim?.mean_arrival_s, 0)} unit="s" icon={<Activity size={14} />} />
-        <Stat label="3 · Total clearance time" value={fmt(sim?.clearance_time_s, 0)} unit="s" tone="teal" icon={<Timer size={14} />} />
+        <Stat label="3 · Total clearance time" value={sim?.complete === false ? "Incomplete" : fmt(sim?.clearance_time_s, 0)} unit={sim?.complete === false ? undefined : "s"} tone={sim?.complete === false ? "warn" : "teal"} icon={<Timer size={14} />} hint={sim?.complete === false && sim.evacuated_clearance_time_s != null ? `last evacuated person ${fmt(sim.evacuated_clearance_time_s, 0)} s` : undefined} />
         <Stat label="Bottlenecks with queues" value={sim ? sim.bottlenecks.filter((b: any) => b.queue_formed).length : "–"} tone={sim?.bottlenecks.some((b: any) => b.queue_formed) ? "warn" : "ok"} icon={<Activity size={14} />} />
       </div>
       <div className="grid grid-cols-1 xl:grid-cols-[1fr_400px] gap-4 mb-4">
@@ -99,9 +105,9 @@ export default function Simulation() {
           </Card>
           <Card title="Bottlenecks" sub="Ranked by total waiting time" pad={false}>
             <table className="tbl">
-              <thead><tr><th>Segment</th><th>Type</th><th className="text-right">We m</th><th className="text-right">Cap. p/s</th><th className="text-right">Persons</th><th className="text-right">Max queue</th><th className="text-right">Mean wait s</th></tr></thead>
+              <thead><tr><th>Segment</th><th>Type</th><th className="text-right">We m</th><th className="text-right">Cap. p/s</th><th className="text-right">Persons</th><th className="text-right">Max queue</th><th className="text-right">Holds / max on it</th><th className="text-right">Queue on it m</th><th className="text-right">Mean wait s</th></tr></thead>
               <tbody>{sim.bottlenecks.slice(0, 20).map((b: any, i: number) => (
-                <tr key={i}><td className="font-mono text-[11px]">{b.edge_id}{b.door && <Badge className="ml-1">door {b.door}</Badge>}</td><td>{b.kind}</td><td className="num">{b.effective_width_m}</td><td className="num">{fmt(b.capacity_pps, 2)}</td><td className="num">{b.persons}</td><td className="num">{b.max_queue}</td><td className="num">{b.queue_formed ? <Badge tone={b.mean_wait_s > 20 ? "bad" : "warn"}>{b.mean_wait_s}</Badge> : b.mean_wait_s}</td></tr>
+                <tr key={i}><td className="font-mono text-[11px]">{b.edge_id}{b.door && <Badge className="ml-1">door {b.door}</Badge>}</td><td>{b.kind}</td><td className="num">{b.effective_width_m}</td><td className="num">{fmt(b.capacity_pps, 2)}</td><td className="num">{b.persons}</td><td className="num">{b.max_queue}</td><td className="num">{b.storage_persons ?? "–"} / {b.max_occupancy ?? "–"}{b.full && <Badge tone="bad" className="ml-1">full{b.blocks_junction ? ` – blocks ${b.blocks_junction}` : ""}</Badge>}</td><td className="num">{fmt(b.max_queue_length_m, 1)}</td><td className="num">{b.queue_formed ? <Badge tone={b.mean_wait_s > 20 ? "bad" : "warn"}>{b.mean_wait_s}</Badge> : b.mean_wait_s}</td></tr>
               ))}</tbody>
             </table>
             {sim.warnings.length > 0 && <ul className="p-3 text-[12px] text-amber-800">{sim.warnings.map((w: string, i: number) => <li key={i}>• {w}</li>)}</ul>}

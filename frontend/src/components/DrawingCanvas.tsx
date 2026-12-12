@@ -39,6 +39,8 @@ interface Props {
   className?: string;
   children?: ReactNode;
   showAlternatives?: boolean;
+  /** People to draw on top of the plan (agent-based playback), in page units */
+  dots?: { x: number; y: number; color: string; level?: string; ring?: boolean }[];
 }
 
 const TOOL_META: Record<Tool, { icon: ReactNode; label: string; key?: string }> = {
@@ -56,10 +58,12 @@ const TOOL_META: Record<Tool, { icon: ReactNode; label: string; key?: string }> 
 };
 
 const EDGE_KINDS: EdgeKind[] = ["walkway", "corridor", "platform", "road", "exit_route", "door_passage", "ramp", "stair", "ladder"];
-const ZONE_KINDS: ZoneKind[] = ["obstacle", "restricted", "walkable_confirmed", "walkable_proposed", "unclassified"];
+const ZONE_KINDS: ZoneKind[] = ["obstacle", "restricted", "wall", "building", "walkable_confirmed", "walkable_proposed", "unclassified"];
 const ZONE_STYLE: Record<string, { fill: string; stroke: string; layer: string }> = {
   obstacle: { fill: "rgba(51,65,85,0.28)", stroke: "#334155", layer: "obstacles" },
   restricted: { fill: "rgba(220,53,69,0.18)", stroke: "#DC3545", layer: "obstacles" },
+  wall: { fill: "rgba(0,0,0,0)", stroke: "#0F172A", layer: "obstacles" },
+  building: { fill: "rgba(0,0,0,0)", stroke: "#0F172A", layer: "obstacles" },
   walkable_confirmed: { fill: "rgba(33,163,102,0.14)", stroke: "#21A366", layer: "walkable" },
   walkable_proposed: { fill: "rgba(0,169,157,0.08)", stroke: "#00A99D", layer: "walkable" },
   unclassified: { fill: "rgba(148,163,184,0.15)", stroke: "#94A3B8", layer: "structures" },
@@ -88,7 +92,7 @@ function usePdfPage(url?: string, pageIndex = 0) {
 
 export default function DrawingCanvas({
   tools = ["select", "pan", "measure"], defaultTool = "select", onCalibrate, onProbe, probeRoute, onEdgeClick, closedEdges = [],
-  edgeColors, preview, imageOverlay, className, children, showAlternatives = true,
+  edgeColors, preview, imageOverlay, className, children, showAlternatives = true, dots,
 }: Props) {
   const st = useStore();
   const { model, drawing, projectId, layers, selection, run, heat, highlight, level } = st;
@@ -101,7 +105,7 @@ export default function DrawingCanvas({
   const [tool, setTool] = useState<Tool>(defaultTool);
   const [edgeKind, setEdgeKind] = useState<EdgeKind>("walkway");
   const [nodeType, setNodeType] = useState<string>("junction");
-  const [zoneKind, setZoneKind] = useState<ZoneKind>("obstacle");
+  const [zoneKind, setZoneKind] = useState<ZoneKind | "occupied_area">("obstacle");
   const [newStatus, setNewStatus] = useState<Status>("confirmed");
   const [chainStart, setChainStart] = useState<string | null>(null);
   const [draft, setDraft] = useState<number[][]>([]);
@@ -305,7 +309,15 @@ export default function DrawingCanvas({
   const finishZone = () => {
     if (draft.length >= 3) {
       const pts = draft.map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100]);
-      st.edit((m) => { m.zones.push({ id: nextId("Z", m.zones), kind: zoneKind, points: pts, level: curLevel, label: "", source: "manual", confidence: 1 }); });
+      if (zoneKind === "occupied_area") {
+        st.edit((m) => {
+          m.areas = m.areas || [];
+          const id = nextId("A", m.areas);
+          m.areas.push({ id, name: `Area ${id}`, points: pts, level: curLevel, category: "process", occupied: true, personnel: 0, person_category: "normal",
+            criteria_id: null, assigned_destination: null, sample_corners: true, sample_grid: true, notes: "", status: "confirmed" });
+          setTimeout(() => st.select({ type: "area", id }), 0);
+        });
+      } else st.edit((m) => { m.zones.push({ id: nextId("Z", m.zones), kind: zoneKind, points: pts, level: curLevel, label: "", source: "manual", confidence: 1 }); });
     }
     setDraft([]);
   };
@@ -319,6 +331,7 @@ export default function DrawingCanvas({
         m.edges = m.edges.filter((e) => e.a !== sel.id && e.b !== sel.id);
       } else if (sel.type === "edge") m.edges = m.edges.filter((e) => e.id !== sel.id);
       else if (sel.type === "zone") m.zones = m.zones.filter((z) => z.id !== sel.id);
+      else if (sel.type === "area") m.areas = (m.areas || []).filter((z) => z.id !== sel.id);
       else if (sel.type === "location") m.locations = m.locations.filter((l) => l.id !== sel.id);
       else if (sel.type === "destination") m.destinations = m.destinations.filter((d) => d.id !== sel.id);
     });
@@ -401,7 +414,7 @@ export default function DrawingCanvas({
   });
 
   // ---- render data ------------------------------------------------------------
-  const zones = (model?.zones || []).filter((z) => onLevel(z.level) && z.points.length >= 3 && layers[(ZONE_STYLE[z.kind]?.layer || "structures") as keyof typeof layers]);
+  const zones = (model?.zones || []).filter((z) => onLevel(z.level) && z.points.length >= (z.kind === "wall" ? 2 : 3) && layers[(ZONE_STYLE[z.kind]?.layer || "structures") as keyof typeof layers]);
   const edges = useMemo(() => (model?.edges || []).map((e) => ({ e, pl: model ? edgePolyline(model, e, nodeMap) : null })).filter((x) => x.pl), [model, nodeMap]);
   const closed = new Set(closedEdges);
   const highlighted = run?.results.find((r) => r.location_id === highlight);
@@ -447,9 +460,18 @@ export default function DrawingCanvas({
               const s = ZONE_STYLE[z.kind];
               const sel = selection?.type === "zone" && selection.id === z.id;
               return (
-                <Line key={z.id} points={flat(z.points)} closed fill={s.fill} stroke={sel ? "#00A99D" : s.stroke} strokeWidth={sel ? 2.5 : 1}
+                <Line key={z.id} points={flat(z.points)} closed={z.kind !== "wall"} fill={z.kind === "wall" ? undefined : s.fill} stroke={sel ? "#00A99D" : s.stroke} strokeWidth={sel ? 2.5 : (z.kind === "wall" || z.kind === "building" ? 2 : 1)}
                   strokeScaleEnabled={false} dash={z.kind.endsWith("proposed") || z.kind === "unclassified" ? [6, 4] : undefined}
                   onClick={(ev) => { if (tool === "select") { ev.cancelBubble = true; st.select({ type: "zone", id: z.id }); } }} />
+              );
+            })}
+            {/* occupied areas (escape analysis) */}
+            {(model?.areas || []).filter((a) => onLevel(a.level) && a.points.length >= 3).map((a) => {
+              const sel = selection?.type === "area" && selection.id === a.id;
+              return (
+                <Line key={"area-" + a.id} points={flat(a.points)} closed fill="rgba(124,58,237,0.07)" stroke={sel ? "#00A99D" : "#7C3AED"} strokeWidth={sel ? 2.5 : 1.2}
+                  strokeScaleEnabled={false} dash={[10, 5]}
+                  onClick={(ev) => { if (tool === "select") { ev.cancelBubble = true; st.select({ type: "area", id: a.id }); } }} />
               );
             })}
             {/* heatmap */}
@@ -535,6 +557,11 @@ export default function DrawingCanvas({
               <Line points={flat(probeRoute.path_coords)} stroke="#0F172A" strokeWidth={5} strokeScaleEnabled={false} lineCap="round" opacity={0.85} listening={false} />
             )}
             {probeRoute && <Circle x={probeRoute.start_xy[0]} y={probeRoute.start_xy[1]} radius={6 * k} fill="#0F172A" stroke="white" strokeWidth={2} strokeScaleEnabled={false} listening={false} />}
+            {/* people (agent-based playback) */}
+            {dots && dots.filter((d) => onLevel(d.level)).map((d, i) => (
+              <Circle key={`dot${i}`} x={d.x} y={d.y} radius={3 * k} fill={d.color} stroke={d.ring ? "#DC2626" : "white"}
+                strokeWidth={d.ring ? 1.5 : 0.6} strokeScaleEnabled={false} listening={false} perfectDrawEnabled={false} />
+            ))}
             {/* destinations */}
             {layers.destinations && (model?.destinations || []).filter((d) => onLevel(d.level)).map((d) => {
               const sel = selection?.type === "destination" && selection.id === d.id;
@@ -617,7 +644,7 @@ export default function DrawingCanvas({
         )}
         {tool === "edge" && <MiniSelect value={edgeKind} onChange={(v) => setEdgeKind(v as EdgeKind)} options={EDGE_KINDS} />}
         {tool === "node" && <MiniSelect value={nodeType} onChange={setNodeType} options={["junction", "door", "gate", "exit", "stair_landing", "ladder_landing", "access"]} />}
-        {tool === "zone" && <MiniSelect value={zoneKind} onChange={(v) => setZoneKind(v as ZoneKind)} options={ZONE_KINDS} />}
+        {tool === "zone" && <MiniSelect value={zoneKind} onChange={(v) => setZoneKind(v as any)} options={[...ZONE_KINDS, "occupied_area"]} />}
         {(tool === "edge" || tool === "node") && <MiniSelect value={newStatus} onChange={(v) => setNewStatus(v as Status)} options={["confirmed", "proposed"]} />}
       </div>
 

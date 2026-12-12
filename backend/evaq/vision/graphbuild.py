@@ -148,7 +148,8 @@ def bridge_gaps(lines: list[dict], max_gap: float, max_angle_deg: float = 35.0, 
     raw = [g for g in raw if g.length > 0]
     if not raw:
         return []
-    merged = linemerge(unary_union(raw))
+    noded = unary_union(raw)
+    merged = noded if isinstance(noded, LineString) else linemerge(noded)
     geoms = list(merged.geoms) if isinstance(merged, MultiLineString) else [merged]
     # endpoint degree on the noded network
     deg: dict = {}

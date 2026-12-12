@@ -1,0 +1,113 @@
+{
+ "type": "FeatureCollection",
+ "features": [
+  {
+   "type": "Feature",
+   "properties": {
+    "hazard_type": "thermal_radiation",
+    "value": 5.0,
+    "unit": "kW/m2",
+    "time_s": 75
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       1035.0,
+       1990.0
+      ],
+      [
+       1055.0,
+       1990.0
+      ],
+      [
+       1055.0,
+       2010.0
+      ],
+      [
+       1035.0,
+       2010.0
+      ],
+      [
+       1035.0,
+       1990.0
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "properties": {
+    "hazard_type": "thermal_radiation",
+    "value": 12.5,
+    "unit": "kW/m2",
+    "time_s": 75
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       1040.0,
+       1995.0
+      ],
+      [
+       1050.0,
+       1995.0
+      ],
+      [
+       1050.0,
+       2005.0
+      ],
+      [
+       1040.0,
+       2005.0
+      ],
+      [
+       1040.0,
+       1995.0
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "properties": {
+    "hazard_type": "thermal_radiation",
+    "value": 37.5,
+    "unit": "kW/m2",
+    "time_s": 75
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       1043.0,
+       1998.0
+      ],
+      [
+       1047.0,
+       1998.0
+      ],
+      [
+       1047.0,
+       2002.0
+      ],
+      [
+       1043.0,
+       2002.0
+      ],
+      [
+       1043.0,
+       1998.0
+      ]
+     ]
+    ]
+   }
+  }
+ ]
+}

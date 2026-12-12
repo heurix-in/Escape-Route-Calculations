@@ -1,0 +1,199 @@
+{
+ "plant": "legacy-test-plan",
+ "scale_ratio": 1000,
+ "metres_per_unit": 0.35277777777777775,
+ "note": "Truth digitised from the green route geometry of test-plan-vector.pdf; distances are along the drawn routes (door to assembly area centre).",
+ "starts": [
+  {
+   "id": "U100",
+   "name": "UNIT-100",
+   "page": [
+    350,
+    450
+   ],
+   "true_distance_m": 640.3,
+   "true_muster": "EAA-2"
+  },
+  {
+   "id": "U200",
+   "name": "UNIT-200",
+   "page": [
+    790,
+    450
+   ],
+   "true_distance_m": 485.1,
+   "true_muster": "EAA-2"
+  },
+  {
+   "id": "U300",
+   "name": "UNIT-300",
+   "page": [
+    1325,
+    500
+   ],
+   "true_distance_m": 336.9,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "CCR",
+   "name": "CCR",
+   "page": [
+    1750,
+    380
+   ],
+   "true_distance_m": 229.3,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "U400",
+   "name": "UNIT-400",
+   "page": [
+    1350,
+    950
+   ],
+   "true_distance_m": 254.0,
+   "true_muster": "EAA-1"
+  },
+  {
+   "id": "SS2",
+   "name": "SS-2",
+   "page": [
+    1650,
+    1100
+   ],
+   "true_distance_m": 389.8,
+   "true_muster": "EAA-2"
+  },
+  {
+   "id": "TK",
+   "name": "TANK FARM",
+   "page": [
+    570,
+    1175
+   ],
+   "true_distance_m": 306.9,
+   "true_muster": "EAA-2"
+  }
+ ],
+ "musters": [
+  {
+   "id": "EAA-1",
+   "name": "EMERGENCY ASSEMBLY AREA EAA-1",
+   "page": [
+    1950,
+    830
+   ]
+  },
+  {
+   "id": "EAA-2",
+   "name": "EAA-2",
+   "page": [
+    1030,
+    1585
+   ]
+  }
+ ],
+ "network_page": [
+  [
+   [
+    350,
+    450
+   ],
+   [
+    350,
+    830
+   ]
+  ],
+  [
+   [
+    350,
+    830
+   ],
+   [
+    1030,
+    830
+   ]
+  ],
+  [
+   [
+    790,
+    450
+   ],
+   [
+    790,
+    830
+   ]
+  ],
+  [
+   [
+    1325,
+    500
+   ],
+   [
+    1325,
+    830
+   ]
+  ],
+  [
+   [
+    1325,
+    830
+   ],
+   [
+    1950,
+    830
+   ]
+  ],
+  [
+   [
+    1750,
+    380
+   ],
+   [
+    1750,
+    830
+   ]
+  ],
+  [
+   [
+    1030,
+    150
+   ],
+   [
+    1030,
+    1585
+   ]
+  ],
+  [
+   [
+    570,
+    1175
+   ],
+   [
+    1030,
+    1175
+   ]
+  ],
+  [
+   [
+    1350,
+    950
+   ],
+   [
+    1350,
+    830
+   ]
+  ],
+  [
+   [
+    1650,
+    1100
+   ],
+   [
+    1030,
+    1100
+   ]
+  ]
+ ],
+ "road_width_m": 20
+}

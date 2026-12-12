@@ -23,7 +23,7 @@ import networkx as nx
 
 from .. import ENGINE_NAME, ENGINE_VERSION
 from ..models import Calibration, DrawingModel, Location, Settings
-from .network import SINK, Network, Overrides, build_network
+from .network import ON_SEGMENT_M, SINK, Network, Overrides, build_network
 from .timing import MOBILITY_LIMITED, arc_cost, pre_movement_delays, resolve_profile
 
 ALT_PENALTY = 6.0
@@ -33,9 +33,12 @@ def model_hash(model: DrawingModel) -> str:
     return hashlib.sha256(json.dumps(model.model_dump(), sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict] = None) -> Callable:
+def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict] = None,
+               category: Optional[str] = None) -> Callable:
     cache: dict = {}
     use_time = settings.objective == "time"
+    no_ladder = category in MOBILITY_LIMITED  # mobility-limited persons never use ladders, whatever speed profile applies
+    ladder_factor = settings.vertical.ladder_penalty_factor if settings.vertical.ladder_use == "last_resort" else 1.0
 
     def w(u, v, d):
         key = (u, v)
@@ -43,15 +46,31 @@ def _weight_fn(net: Network, profile, settings: Settings, penalty: Optional[dict
             c = cache[key]
         else:
             c = arc_cost(d, profile, settings)
+            if c is not None and no_ladder and d.get("kind") == "ladder":
+                c = None
             cache[key] = c
         if c is None:
             return None
         val = c.time_s if use_time else c.distance_m + 1e-6 * c.time_s
+        if d.get("kind") == "ladder" and ladder_factor != 1.0:
+            val *= ladder_factor  # route choice only; reported times use the real arc cost
         if penalty and d.get("edge_id") in penalty:
             val *= penalty[d["edge_id"]]
         return val
 
     return w
+
+
+def destination_allowed(dest, profile_id: str, category: str) -> bool:
+    """Accessibility rule shared by routing, simulation and the heatmap.
+
+    Mobility-limited personnel (by category or by the resolved speed profile,
+    including a global profile override) may only be sent to destinations
+    marked accessible.
+    """
+    if profile_id in MOBILITY_LIMITED or category in MOBILITY_LIMITED:
+        return bool(dest.accessible)
+    return True
 
 
 def _sink_graph(net: Network, targets: list[str]) -> nx.DiGraph:
@@ -186,7 +205,7 @@ def route_location(
     nodes_by_id = {n.id: n for n in model.nodes}
     dsts = {d.id: d for d in model.destinations}
     profile = resolve_profile(loc.category, settings)
-    pre = pre_movement_delays(settings)
+    pre = pre_movement_delays(settings, loc.category)
     pre_total = sum(v for _, v in pre)
     res: dict = dict(
         location_id=loc.id,
@@ -219,9 +238,8 @@ def route_location(
     for d in model.destinations:
         if not d.available or d.id in overrides.unavailable_destinations:
             continue
-        if profile.id in MOBILITY_LIMITED or loc.category in MOBILITY_LIMITED:
-            if not d.accessible:
-                continue
+        if not destination_allowed(d, profile.id, loc.category):
+            continue
         a = net.attachments.get(d.id)
         if a and a.graph_node:
             available.append(d.id)
@@ -230,7 +248,7 @@ def route_location(
         res["warnings"].append("No available, connected safe destination")
         return res
 
-    base_w = _weight_fn(net, profile, settings)
+    base_w = _weight_fn(net, profile, settings, category=loc.category)
     try:
         lengths, paths = nx.single_source_dijkstra(net.G, src, weight=base_w)
     except nx.NodeNotFound:
@@ -292,6 +310,8 @@ def route_location(
     if info["provisional"] or att.outside_walkable:
         res["flags"].append("provisional")
         res["warnings"].append("Route relies on unverified (proposed) geometry or an unverified start area")
+    _connection_check(net, loc, att, res, reach, base_w, profile, settings, nodes_by_id)
+    _destination_connection_check(net, best, res, lengths, paths, profile, settings, nodes_by_id)
 
     crit = settings.criteria
     exceeds = []
@@ -323,7 +343,7 @@ def route_location(
         for _ in range(max(0, settings.alternatives_k - 1)):
             for eid in found[-1]["edge_ids"]:
                 penalty[eid] = penalty.get(eid, 1.0) * ALT_PENALTY
-            pw = _sink_weight(_weight_fn(net, profile, settings, penalty))
+            pw = _sink_weight(_weight_fn(net, profile, settings, penalty, category=loc.category))
             try:
                 p = nx.dijkstra_path(H, src, SINK, weight=pw)
             except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -352,6 +372,121 @@ def route_location(
     return res
 
 
+def _connection_check(net: Network, loc: Location, att, res: dict, reach: list[str], base_w, profile,
+                      settings: Settings, nodes_by_id) -> None:
+    """Compare the chosen network connection with other segments inside the snap tolerance.
+
+    Snapping a start point to the nearest segment can silently create a
+    shortcut when the drawing has a gap (e.g. the nearest segment belongs to a
+    different walkway that is not connected where it looks connected). For each
+    other segment within the snap tolerance the route is recomputed; when the
+    route through the chosen connection is much shorter than through another
+    nearby segment, the result is flagged and marked provisional until an
+    engineer confirms the connection (``Location.attach_edge``).
+    """
+    res["connection_check"] = dict(
+        status="confirmed" if att.confirmed else ("single_candidate" if not att.alternatives else "checked"),
+        chosen_edge_id=att.edge_id, access_leg_m=round(att.distance_m, 2), alternatives=[],
+    )
+    if att.confirmed or not att.alternatives or not settings.connection_check:
+        return
+    chosen = res["distance_m"]
+    tol_m, ratio = settings.connection_shortcut_tolerance_m, settings.connection_shortcut_ratio
+    sinks = [f"destination:{t}" for t in reach]
+    for k, (_alt_v, eid2, d2) in enumerate(att.alternatives, 1):
+        src2 = f"location_alt:{loc.id}#{k}"
+        if src2 not in net.G:
+            continue
+        lengths2, paths2 = nx.single_source_dijkstra(net.G, src2, weight=base_w)
+        reached = [t for t in sinks if t in lengths2]
+        entry = dict(edge_id=eid2, access_leg_m=round(d2, 2), distance_m=None)
+        res["connection_check"]["alternatives"].append(entry)
+        if not reached:
+            continue
+        t2 = min(reached, key=lambda t: lengths2[t])
+        alt_dist = describe_path(net, net.G, paths2[t2], profile, settings, nodes_by_id)["distance_m"]
+        entry["distance_m"] = alt_dist
+        margin = max(tol_m, ratio * max(alt_dist, chosen))
+        if alt_dist - chosen > margin:
+            entry["finding"] = "chosen_connection_much_shorter"
+            if "connection_check_required" not in res["flags"]:
+                res["flags"].append("connection_check_required")
+            if "provisional" not in res["flags"]:
+                res["flags"].append("provisional")
+            res["warnings"].append(
+                f"Connection check required: the route uses the nearest segment {att.edge_id} ({att.distance_m:.1f} m away) "
+                f"and is {chosen:.1f} m, but connecting to segment {eid2} ({d2:.1f} m away) gives {alt_dist:.1f} m. "
+                "The short route may cross a drawing gap – confirm the connection. Result is PROVISIONAL."
+            )
+        elif chosen - alt_dist > margin:
+            # Conservative direction (nearest connection gives the longer route): recorded for review, not flagged.
+            entry["finding"] = "chosen_connection_longer_conservative"
+    res["connection_check"]["status"] = (
+        "review_required" if "connection_check_required" in res["flags"] else "checked"
+    )
+
+
+def _destination_connection_check(net: Network, dest_id: str, res: dict, lengths: dict, paths: dict, profile,
+                                  settings: Settings, nodes_by_id) -> None:
+    """The same connection check for the destination (muster point / safe area) of the chosen route.
+
+    A destination snapped to the nearest segment can create the same false
+    shortcut as a start point: the nearest segment may be a different walkway
+    that is not connected where it looks connected, while the walkway the
+    destination really belongs to stops short of it. For every other segment
+    within the snap tolerance of the destination, the route from the same start
+    point to the destination connected via that segment is computed; when the
+    route through the chosen connection is much shorter, the result is flagged
+    ``connection_check_required`` and PROVISIONAL until an engineer confirms the
+    connection (``Destination.attach_edge``). The same thresholds as for start
+    points apply. A destination drawn on a segment (access leg ≤ 0.05 m) is
+    taken as joined to it by the drawing and is not compared (status
+    ``on_segment``).
+    """
+    datt = net.attachments.get(dest_id)
+    if datt is None or datt.graph_node is None:
+        return
+    entry = dict(
+        destination_id=dest_id,
+        status="confirmed" if datt.confirmed else (
+            "checked" if datt.alternatives else ("on_segment" if datt.distance_m <= ON_SEGMENT_M else "single_candidate")),
+        chosen_edge_id=datt.edge_id, access_leg_m=round(datt.distance_m, 2), alternatives=[],
+    )
+    res.setdefault("connection_check", {})["destination"] = entry
+    if datt.confirmed or not datt.alternatives or not settings.connection_check:
+        return
+    chosen = res["distance_m"]
+    tol_m, ratio = settings.connection_shortcut_tolerance_m, settings.connection_shortcut_ratio
+    flagged = False
+    for k, (_alt_v, eid2, d2) in enumerate(datt.alternatives, 1):
+        tgt = f"destination_alt:{dest_id}#{k}"
+        alt = dict(edge_id=eid2, access_leg_m=round(d2, 2), distance_m=None)
+        entry["alternatives"].append(alt)
+        if tgt not in lengths:
+            continue
+        alt_dist = describe_path(net, net.G, paths[tgt], profile, settings, nodes_by_id)["distance_m"]
+        alt["distance_m"] = alt_dist
+        margin = max(tol_m, ratio * max(alt_dist, chosen))
+        if alt_dist - chosen > margin:
+            alt["finding"] = "chosen_connection_much_shorter"
+            flagged = True
+            res["warnings"].append(
+                f"Connection check required: muster point / safe destination '{res.get('destination_name') or dest_id}' "
+                f"connects to the nearest segment {datt.edge_id} ({datt.distance_m:.1f} m away) and the route is "
+                f"{chosen:.1f} m, but connecting it to segment {eid2} ({d2:.1f} m away) gives {alt_dist:.1f} m. "
+                "The short route may cross a drawing gap – confirm the connection. Result is PROVISIONAL."
+            )
+        elif chosen - alt_dist > margin:
+            # Conservative direction (nearest connection gives the longer route): recorded for review, not flagged.
+            alt["finding"] = "chosen_connection_longer_conservative"
+    entry["status"] = "review_required" if flagged else "checked"
+    if flagged:
+        for f in ("connection_check_required", "provisional"):
+            if f not in res["flags"]:
+                res["flags"].append(f)
+        res["connection_check"]["status"] = "review_required"
+
+
 def summarize(results: list[dict], model: DrawingModel) -> dict:
     ok = [r for r in results if r.get("total_time_s") is not None]
     times = [r["total_time_s"] for r in ok]
@@ -368,6 +503,7 @@ def summarize(results: list[dict], model: DrawingModel) -> dict:
         exceeding_criteria=sum(1 for r in results if "exceeds_criteria" in r["flags"]),
         single_route_dependent=sum(1 for r in results if r["single_route_dependent"]),
         provisional=sum(1 for r in results if "provisional" in r["flags"]),
+        connection_check_required=sum(1 for r in results if "connection_check_required" in r["flags"]),
         personnel_without_route=sum(r["personnel"] for r in results if r.get("total_time_s") is None),
     )
 
@@ -385,10 +521,36 @@ def calculate(
     mpu = require_confirmed(calibration)
     ov = overrides or Overrides()
     net = build_network(model, mpu, settings, ov)
-    locs = [l for l in model.locations if not location_ids or l.id in location_ids]
-    results = [route_location(net, l, model, settings, ov) for l in locs]
+    locs = [l for l in model.locations if (not location_ids or l.id in location_ids) and l.status == "confirmed"]
+    results = [route_location(net, l, model, settings, ov, keep_path=True) for l in locs]
     nodes_by_id = {n.id: n for n in model.nodes}
     assumptions = build_assumptions(settings, calibration, net)
+    dests = destination_loads(results, model)
+    escape = None
+    if settings.escape.enabled:
+        from . import escape_analysis
+
+        escape = escape_analysis.run(model, mpu, settings, ov, net, results, dests)
+        dests = escape.pop("destinations")
+        assumptions += escape_assumptions(settings, escape)
+    for r in results:
+        r.pop("node_path", None)
+    summary = summarize(results, model)
+    if escape is not None:
+        summary.update(
+            verdict_pass=escape["verdicts"]["pass"],
+            verdict_fail=escape["verdicts"]["fail"],
+            verdict_review=escape["verdicts"]["review"],
+            verdict_not_assessed=escape["verdicts"]["not_assessed"],
+            areas=len(escape["areas"]),
+            area_fail=escape["area_verdicts"]["fail"],
+            dead_ends=len(escape["dead_ends"]),
+            occupied_dead_ends=sum(1 for b in escape["dead_ends"] if b["occupied_by"]),
+            single_points_of_failure=len(escape["single_points_of_failure"]),
+        )
+    cap_warn = [f"Destination '{d['name']}' is assigned {d['assigned']} persons > capacity {d['capacity']}"
+                + (f" (includes {d['assigned_from_areas']} from area head counts)" if d.get("assigned_from_areas") else "")
+                for d in dests if d["over_capacity"]]
     return dict(
         engine=dict(name=ENGINE_NAME, version=ENGINE_VERSION),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -406,12 +568,58 @@ def calculate(
             segments_used=len(net.used_edges),
             segments_excluded=net.excluded_edges,
             proposed_segments_used=sorted(net.proposed_edges & net.used_edges),
+            diagnostics=net.diagnostics,
         ),
-        warnings=net.warnings,
+        warnings=net.warnings + cap_warn,
         assumptions=assumptions,
-        summary=summarize(results, model),
+        summary=summary,
+        destinations=dests,
+        escape_analysis=escape,
         results=results,
     )
+
+
+def escape_assumptions(settings: Settings, escape: dict) -> list[str]:
+    es = settings.escape
+    a = [
+        "Escape route analysis (screening definitions, not a compliance check): " + escape["definitions"]["dead_end"],
+        "Common path of travel: " + escape["definitions"]["common_path"]
+        + f" Merge distance at destinations: {es.independence_merge_m:g} m.",
+        "Single point of failure: " + escape["definitions"]["single_point_of_failure"],
+    ]
+    if escape["areas"]:
+        a.append("Area worst case: " + escape["definitions"]["farthest_point"]
+                 + f" Spacing: {es.area_sample_step_m:g} m along routes, {es.area_grid_step_m:g} m grid.")
+    if es.criteria_sets:
+        a.append("Acceptance criteria sets are user inputs: " + "; ".join(
+            f"'{c.name}'" for c in es.criteria_sets) + ". EVAQ contains no regulatory values.")
+    v = settings.vertical
+    a.append(f"Ladders: {v.ladder_use.replace('_', ' ')}"
+             + (f" (route choice weight x{v.ladder_penalty_factor:g})" if v.ladder_use == "last_resort" else "")
+             + f", direction {'down only' if v.ladder_direction == 'down_only' else 'both ways'}, "
+             f"{v.ladder_transfer_s:g} s transfer time per ladder; never used by mobility-impaired or assisted persons.")
+    return a
+
+
+def destination_loads(results: list[dict], model: DrawingModel) -> list[dict]:
+    """Personnel assigned to each destination by the free-flow routes, against its capacity."""
+    load: dict[str, int] = {}
+    for r in results:
+        if r.get("destination_id") and r.get("total_time_s") is not None:
+            load[r["destination_id"]] = load.get(r["destination_id"], 0) + r["personnel"]
+    out = []
+    for d in model.destinations:
+        n = load.get(d.id, 0)
+        out.append(dict(destination_id=d.id, name=d.name, assigned=n, capacity=d.capacity,
+                        remaining_capacity=(d.capacity - n) if d.capacity is not None else None,
+                        utilisation_pct=round(100.0 * n / d.capacity, 1) if d.capacity else None,
+                        over_capacity=d.capacity is not None and n > d.capacity))
+    return out
+
+
+def _capacity_warnings(results: list[dict], model: DrawingModel) -> list[str]:
+    return [f"Destination '{d['name']}' is assigned {d['assigned']} persons > capacity {d['capacity']}"
+            for d in destination_loads(results, model) if d["over_capacity"]]
 
 
 def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> list[str]:
@@ -422,7 +630,12 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
         "Stair travel distance is measured along the pitch: √(plan length² + rise²) unless a measured length is entered.",
         f"Route optimisation objective: minimum estimated {'travel time' if settings.objective == 'time' else 'distance'}.",
         f"Destination selection: {'nearest available valid destination' if settings.destination_mode == 'nearest' else 'user-assigned destination (nearest used if unavailable)'}.",
-        f"Starting locations connect to the route network by a straight access leg (≤ {settings.snap_tolerance_m:g} m) that does not cross obstacle or restricted zones.",
+        f"Starting locations and destinations connect to the route network by an access leg whose walked length is ≤ {settings.snap_tolerance_m:g} m. The leg is straight when clear; otherwise it walks around obstacle and restricted zones and around walls and building outlines, passing only through marked doors (door gap snap {settings.access.door_gap_snap_m:g} m, wall thickness {settings.access.wall_thickness_m:g} m). A point with no such leg is reported as having no clear access.",
+        "Every route segment is checked against obstacle and restricted zones on its level; segments passing through "
+        "one are excluded unless confirmed by the engineer.",
+        "Where a starting location or a destination lies within the snap tolerance of more than one segment, the route "
+        "via each connection is compared; much shorter routes via the nearest connection are flagged PROVISIONAL "
+        "(possible drawing gap).",
         "Only confirmed route segments are used." if not settings.include_proposed else
         "Unverified (proposed) segments permitted – affected results are flagged PROVISIONAL and are not final engineering results.",
         "Escape-arrow directions are respected." if settings.respect_direction else "Segment direction restrictions ignored.",
@@ -434,7 +647,20 @@ def build_assumptions(settings: Settings, cal: Calibration, net: Network) -> lis
     if settings.conditions.reduced_visibility:
         a.append(f"Reduced-visibility speed factor {settings.conditions.visibility_factor:g} applied to all segments.")
     pre = pre_movement_delays(settings)
-    if pre:
+    if settings.response.enabled:
+        r = settings.response
+        a.append("Response time line (from the start of the release, t = 0): detection "
+                 f"{r.detection_s:g} s, alarm {r.alarm_s:g} s, pre-movement per person category ("
+                 + ", ".join(f"{p.category} {p.pre_movement_s:g} s" for p in r.pre_movement)
+                 + (", " if r.pre_movement else "") + f"other categories {r.default_pre_movement_s:g} s). "
+                 "These replace the older reaction/alarm/decision/PPE allowances, which are not added again.")
+        if settings.delays.include_pre_movement:
+            a.append("The older pre-movement allowances are switched on but ignored because the response time line "
+                     "is enabled (no double counting).")
+        extra = [(l, v) for l, v in pre if l not in ("Detection", "Alarm") and not l.startswith("Pre-movement (")]
+        if extra:
+            a.append("Additional delays included: " + ", ".join(f"{l} {v:g} s" for l, v in extra) + ".")
+    elif pre:
         a.append("Additional delays included: " + ", ".join(f"{l} {v:g} s" for l, v in pre) + ".")
     else:
         a.append("No pre-movement (alarm, reaction, decision) allowance included.")
@@ -461,13 +687,18 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
     ov = overrides or Overrides()
     net = build_network(model, mpu, settings, ov)
     profile = resolve_profile(category, settings)
-    w = _weight_fn(net, profile, settings)
+    w = _weight_fn(net, profile, settings, category=category)
     sources = [
         f"destination:{d.id}"
         for d in model.destinations
         if d.available and d.id not in ov.unavailable_destinations and f"destination:{d.id}" in net.G
+        and destination_allowed(d, profile.id, category)
     ]
-    pre = sum(v for _, v in pre_movement_delays(settings)) if include_pre_movement else 0.0
+    excluded_inaccessible = [
+        d.id for d in model.destinations
+        if d.available and d.id not in ov.unavailable_destinations and not destination_allowed(d, profile.id, category)
+    ]
+    pre = sum(v for _, v in pre_movement_delays(settings, category)) if include_pre_movement else 0.0
     R = net.G.reverse(copy=False)
 
     def rw(u, v, d):  # reversed view: arc v->u in G
@@ -501,14 +732,31 @@ def heatmap(model: DrawingModel, calibration: Calibration, settings: Settings, o
         out.append(dict(edge_id=d["edge_id"], level=net.level_of.get(u, "L0"), points=pts, values=vals,
                         directed=back is None, provisional=bool(d.get("provisional"))))
     finite = [x for s in out for x in s["values"] if x is not None]
+    provisional_segments = sorted({s_["edge_id"] for s_ in out if s_["provisional"]})
+    provisional = bool(provisional_segments) or bool(net.proposed_edges & net.used_edges)
+    warnings = list(net.warnings)
+    if provisional:
+        warnings.insert(0, "PROVISIONAL – heatmap includes unverified (proposed) route segments: "
+                           + ", ".join(provisional_segments[:10]) + ("…" if len(provisional_segments) > 10 else ""))
+    if excluded_inaccessible:
+        warnings.append(f"Destinations not accessible for '{profile.id}' personnel excluded: " + ", ".join(excluded_inaccessible))
+    if not sources:
+        warnings.append(f"No available destination is accessible and connected for '{profile.id}' personnel – "
+                        "no travel times shown")
     return dict(
         category=profile.id,
+        requested_category=category,
         include_pre_movement=include_pre_movement,
         bands=[b.model_dump() for b in settings.heat_bands],
         segments=out,
         max_s=max(finite) if finite else None,
         unreachable_samples=sum(1 for s in out for x in s["values"] if x is None),
-        warnings=net.warnings,
+        destinations_used=[x.split(":", 1)[1] for x in sources],
+        destinations_excluded_inaccessible=excluded_inaccessible,
+        provisional=provisional,
+        provisional_segments=provisional_segments,
+        model_hash=model_hash(model),
+        warnings=warnings,
     )
 
 

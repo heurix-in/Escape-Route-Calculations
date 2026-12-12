@@ -90,11 +90,42 @@ def arc_cost(d: dict, profile: SpeedProfile, settings: Settings) -> Optional[Arc
     return ArcCost(travel, travel / v, 0.0, delay, v, delays)
 
 
-def pre_movement_delays(settings: Settings) -> list[tuple[str, float]]:
-    """Per-route allowances that are added once (only if configured)."""
+def response_times(settings: Settings, category: str = "normal") -> dict:
+    """Phase 4 response time line for one person category (seconds from the start of the release).
+
+    Returns detection, alarm and pre-movement times, the pre-movement basis and the
+    pre-movement distribution used by uncertainty runs. Only meaningful when
+    ``settings.response.enabled``.
+    """
+    r = settings.response
+    pm = next((p for p in r.pre_movement if p.category == category), None)
+    pre = pm.pre_movement_s if pm else r.default_pre_movement_s
+    dist = pm.distribution if pm else r.default_distribution
+    return dict(detection_s=r.detection_s, alarm_s=r.alarm_s, pre_movement_s=pre,
+                pre_movement_basis=(pm.basis if pm else "default for categories not listed"),
+                distribution=dist, category=category,
+                departure_s=r.detection_s + r.alarm_s + pre)
+
+
+def pre_movement_delays(settings: Settings, category: Optional[str] = None) -> list[tuple[str, float]]:
+    """Per-route allowances that are added once (only if configured).
+
+    With the Phase 4 response time line enabled, detection, alarm and the
+    category's pre-movement time replace the older reaction / alarm recognition /
+    decision / PPE allowances, so the same delay is never counted twice.
+    """
     d = settings.delays
     items: list[tuple[str, float]] = []
-    if d.include_pre_movement:
+    if settings.response.enabled:
+        rt = response_times(settings, category or "normal")
+        for label, val in (
+            ("Detection", rt["detection_s"]),
+            ("Alarm", rt["alarm_s"]),
+            (f"Pre-movement ({rt['category']})", rt["pre_movement_s"]),
+        ):
+            if val:
+                items.append((label, val))
+    elif d.include_pre_movement:
         for label, val in (
             ("Reaction time", d.reaction_s),
             ("Alarm recognition", d.alarm_recognition_s),

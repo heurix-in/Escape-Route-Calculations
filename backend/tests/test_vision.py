@@ -108,7 +108,9 @@ def test_scanned_drawing_ingest_preprocess_and_detect(tmp_path):
     f.write_bytes(_scanned_pdf())
     info = ingest.ingest(str(f))
     assert info["pages"][0].is_raster
-    assert info["calibration"].status == "uncalibrated"  # no text layer: manual calibration required
+    # no text layer: without OCR the engineer must calibrate by hand; with Tesseract installed the scale
+    # statement can be read from the image, but it is only ever a suggestion until confirmed
+    assert info["calibration"].status == ("suggested" if ingest.ocr_available() else "uncalibrated")
     page = fitz.open(str(f))[0]
     img, z = ingest.render_page(page, 120)
     out, meta = ingest.preprocess_scan(img)
