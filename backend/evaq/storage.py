@@ -120,6 +120,13 @@ class Store:
         p.write_bytes(data)
         return str(p)
 
+    def save_source(self, pid: str, did: str, data: bytes, name: str) -> str:
+        """Keep the original upload (e.g. the DXF) next to the PDF it was drawn onto."""
+        p = self._d(pid, did) / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return str(p)
+
     def delete_drawing(self, pid: str, did: str) -> None:
         shutil.rmtree(self._d(pid, did), ignore_errors=True)
 

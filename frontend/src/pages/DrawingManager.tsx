@@ -39,15 +39,15 @@ export default function DrawingManager() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="Drawing Manager" subtitle="Upload plant layout PDFs (vector or scanned), choose the drawing sheet, record revisions and calibrate the real-world scale." />
+      <PageHeader title="Drawing Manager" subtitle="Upload plant layout PDFs (vector or scanned) or DXF files, choose the drawing sheet, record revisions and calibrate the real-world scale." />
       <div className="grid grid-cols-1 xl:grid-cols-[380px_1fr] gap-4">
         <div className="space-y-4">
           <Card title="Upload drawing / revision">
             <div className="space-y-3">
               <label className="flex flex-col items-center justify-center gap-1 border-2 border-dashed border-slate-300 rounded-xl py-5 cursor-pointer hover:border-teal hover:bg-teal-50/40">
                 <FileUp className="text-teal" />
-                <span className="text-[13px] text-slate-700">{file ? file.name : "Choose a PDF (vector, scanned, with or without escape arrows)"}</span>
-                <input type="file" accept="application/pdf" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+                <span className="text-[13px] text-slate-700">{file ? file.name : "Choose a PDF (vector or scanned) or a DXF"}</span>
+                <input type="file" accept="application/pdf,.pdf,.dxf" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
               </label>
               <div className="grid grid-cols-2 gap-2">
                 <Field label="Revision label"><Input value={rev} onChange={(e) => setRev(e.target.value)} /></Field>
@@ -126,6 +126,13 @@ export default function DrawingManager() {
                     <Field label="Stated for sheet" className="flex-1"><Select value={paper} onChange={setPaper} options={[{ value: "", label: "PDF page size" }, ..."A0 A1 A2 A3 A4".split(" ").map((v) => ({ value: v, label: v }))]} /></Field>
                     <Button variant="primary" disabled={!ratio} onClick={() => calibrate({ method: "scale_ratio", ratio, paper: paper || null }, "Scale applied")}>Apply</Button>
                   </div>
+                  {drawing?.source_format === "dxf" && drawing.cad_import && (
+                    <div className="mb-3 text-[11px] bg-slate-50 rounded-lg p-2 space-y-1">
+                      <h5 className="text-[12px] font-semibold text-navy">Read from DXF</h5>
+                      <div className="text-slate-600">Units: {drawing.cad_import.units} · {drawing.cad_import.layers?.filter((l: any) => l.entities > 0).length} layers used · {drawing.cad_import.block_references} block references · {drawing.cad_import.texts} labels</div>
+                      {(drawing.cad_import.notes || []).map((n: string, i: number) => <div key={i} className="text-slate-500">{n}</div>)}
+                    </div>
+                  )}
                   {(drawing?.calibration_candidates || []).length > 0 && (
                     <>
                       <h5 className="text-[12px] font-semibold text-navy mb-1.5">Detected scale information</h5>

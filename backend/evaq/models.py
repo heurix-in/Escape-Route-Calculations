@@ -240,7 +240,7 @@ CalibrationStatus = Literal["uncalibrated", "suggested", "confirmed"]
 class Calibration(BaseModel):
     status: CalibrationStatus = "uncalibrated"
     metres_per_unit: Optional[float] = None
-    method: Optional[Literal["two_point", "scale_ratio", "pdf_annotation", "dimension"]] = None
+    method: Optional[Literal["two_point", "scale_ratio", "pdf_annotation", "dimension", "cad_units"]] = None
     scale_ratio: Optional[float] = Field(None, description="N in 1:N at the PDF's actual page size")
     units: Literal["m"] = "m"
     confidence: Literal["high", "medium", "low", "none"] = "none"
@@ -596,6 +596,9 @@ class Drawing(BaseModel):
         None, description="Summary and scale cross-check of the last automatic plot plan reading (Phase 2)")
     approved_at: Optional[str] = None
     notes: str = ""
+    source_format: Literal["pdf", "dxf"] = "pdf"
+    cad_import: Optional[dict] = Field(
+        None, description="Phase 5: what was read from a DXF upload (units, layers, entity counts, page mapping, notes)")
 
 
 # ---------------------------------------------------------------------------

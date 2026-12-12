@@ -58,6 +58,7 @@ export interface Drawing {
   meta: { title: string; drawing_number: string; revision_text: string; scale_text: string; paper_size: string; producer: string };
   calibration: Calibration; calibration_candidates: any[]; model_version: number; approved_at?: string | null; notes: string;
   verified_model_version?: number | null; verified_at?: string | null; verified_note?: string; drawing_read?: any;
+  source_format?: "pdf" | "dxf"; cad_import?: any;
 }
 export interface SpeedProfile {
   id: string; name: string; horizontal: number; stair_up: number | null; stair_down: number | null;

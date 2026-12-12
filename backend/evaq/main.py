@@ -23,6 +23,7 @@ from . import verification
 from .models import (Calibration, CoordinateMapping, Destination, Drawing, DrawingModel, HazardScenario, ImpairmentLimit,
                      Location, Project, ProjectInfo, Settings)
 from .pdf import ingest
+from .cad import dxf_import
 from .revision.compare import compare_results, network_diff, transform_points, visual_diff
 from .storage import Store, new_id, now, verify_run
 
@@ -226,9 +227,21 @@ async def upload_drawing(
     data = await file.read()
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "File too large")
-    if not data[:1024].lstrip().startswith(b"%PDF"):
-        raise HTTPException(400, "File is not a PDF")
+    kind = dxf_import.sniff(data)
+    cad_info = None
+    if kind == "dwg":
+        raise HTTPException(400, dxf_import.DWG_MESSAGE)
+    if kind == "dxf":
+        try:
+            pdf_bytes, cad_info = dxf_import.dxf_to_pdf(data)
+        except dxf_import.DxfError as e:
+            raise HTTPException(400, str(e))
+    elif kind != "pdf":
+        raise HTTPException(400, "File is not a PDF or DXF")
     did = new_id("d")
+    if cad_info is not None:
+        store.save_source(pid, did, data, "source.dxf")
+        data = pdf_bytes
     path = store.save_pdf(pid, did, data)
     try:
         info = ingest.ingest(path)
@@ -239,6 +252,11 @@ async def upload_drawing(
                 parent_id=clone_from, uploaded_at=now(), page_index=info["default_page"], pages=info["pages"],
                 meta=info["meta"], calibration=info["calibration"], calibration_candidates=info["calibration_candidates"],
                 notes=notes)
+    if cad_info is not None:
+        d.source_format = "dxf"
+        d.cad_import = cad_info
+        d.calibration = dxf_import.calibration_from_import(cad_info)
+        d.calibration_candidates = []
     model = DrawingModel()
     clone_note = None
     if clone_from:
