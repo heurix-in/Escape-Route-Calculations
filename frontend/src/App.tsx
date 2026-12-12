@@ -17,8 +17,19 @@ import Revisions from "./pages/Revisions";
 import SettingsPage from "./pages/SettingsPage";
 import Simulation from "./pages/Simulation";
 import Verification from "./pages/Verification";
+import Login from "./pages/Login";
+import Users from "./pages/Users";
+import { useAuth } from "./lib/auth";
 
 export default function App() {
+  const { ready, enabled, user, refresh } = useAuth();
+  useEffect(() => { refresh(); }, [refresh]);
+  if (!ready) return null;
+  if (enabled && !user) return <Login />;
+  return <Workspace />;
+}
+
+function Workspace() {
   const { loadProjects, openProject } = useStore();
   useEffect(() => {
     (async () => {
@@ -52,6 +63,7 @@ export default function App() {
         <Route path="/heatmap" element={<HeatmapPage />} />
         <Route path="/reports" element={<Reports />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/users" element={<Users />} />
       </Routes>
     </Layout>
   );

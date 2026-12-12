@@ -5,7 +5,8 @@ export class ApiError extends Error {
 }
 
 async function req<T>(method: string, url: string, body?: unknown, isForm = false): Promise<T> {
-  const init: RequestInit = { method, headers: {} };
+  // X-EVAQ marks requests made by the EVAQ app itself (cross-site protection when sign-in is on)
+  const init: RequestInit = { method, headers: { "X-EVAQ": "1" }, credentials: "same-origin" };
   if (body !== undefined) {
     if (isForm) init.body = body as FormData;
     else { init.body = JSON.stringify(body); (init.headers as Record<string, string>)["Content-Type"] = "application/json"; }
@@ -14,6 +15,7 @@ async function req<T>(method: string, url: string, body?: unknown, isForm = fals
   if (!r.ok) {
     let msg = r.statusText, code;
     try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); code = j.code; } catch { /* ignore */ }
+    if (r.status === 401 && code === "auth_required") window.dispatchEvent(new Event("evaq:auth-required"));
     throw new ApiError(r.status, msg, code);
   }
   const ct = r.headers.get("content-type") || "";
@@ -25,6 +27,19 @@ const D = (pid: string, did: string) => `${P(pid)}/drawings/${did}`;
 
 export const api = {
   health: () => req<any>("GET", "/api/health"),
+  // sign-in, users, project roles, audit (Phase 5; only when the server runs with EVAQ_AUTH=1)
+  authStatus: () => req<any>("GET", "/api/auth/status"),
+  login: (username: string, password: string) => req<any>("POST", "/api/auth/login", { username, password }),
+  logout: () => req<any>("POST", "/api/auth/logout"),
+  changePassword: (old_password: string, new_password: string) => req<any>("POST", "/api/auth/password", { old_password, new_password }),
+  users: () => req<any[]>("GET", "/api/auth/users"),
+  createUser: (body: any) => req<any>("POST", "/api/auth/users", body),
+  updateUser: (uid: string, body: any) => req<any>("PATCH", `/api/auth/users/${uid}`, body),
+  resetPassword: (uid: string, new_password: string) => req<any>("POST", `/api/auth/users/${uid}/password`, { new_password }),
+  authAudit: (q: { user_id?: string; project_id?: string; limit?: number } = {}) =>
+    req<any[]>("GET", `/api/auth/audit?${new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined && v !== "").map(([k, v]) => [k, String(v)]))}`),
+  members: (pid: string) => req<any[]>("GET", `/api/auth/projects/${pid}/members`),
+  setMember: (pid: string, user_id: string, role: string | null) => req<any[]>("PUT", `/api/auth/projects/${pid}/members`, { user_id, role }),
   dashboard: () => req<any>("GET", "/api/dashboard"),
   demo: () => req<any>("POST", "/api/demo"),
   projects: () => req<Project[]>("GET", "/api/projects"),

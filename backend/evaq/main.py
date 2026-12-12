@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -28,8 +28,101 @@ from .revision.compare import compare_results, network_diff, transform_points, v
 from .storage import Store, new_id, now, verify_run
 
 app = FastAPI(title="EVAQ – Escape Route & Evacuation Time Analysis", version=ENGINE_VERSION)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 store = Store()
+
+# ---------------------------------------------------------------------------
+# Multi-user sign-in (Phase 5) – off unless EVAQ_AUTH=1
+# ---------------------------------------------------------------------------
+from . import auth as _auth  # noqa: E402
+from .auth import rbac  # noqa: E402
+from .auth.context import current_user  # noqa: E402
+
+AUTH_ON = _auth.enabled()
+auth_svc = None
+if AUTH_ON:
+    from .auth.service import AuthService
+    from .db import get_engine
+    auth_svc = AuthService(get_engine(data_dir=store.root))
+
+SESSION_COOKIE = "evaq_session"
+_UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _json_reply(status: int, detail: str, code: str = ""):
+    import json as _j
+    body = _j.dumps(dict(detail=detail, code=code) if code else dict(detail=detail)).encode()
+    return status, [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())], body
+
+
+class AuthMiddleware:
+    """Checks the session and the role for every /api request (pure ASGI, so the
+    signed-in user is visible to the endpoint through ``current_user``)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or auth_svc is None:
+            return await self.app(scope, receive, send)
+        from anyio import to_thread
+        method, path = scope["method"].upper(), scope["path"]
+        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+        token, via_cookie = None, False
+        authz = headers.get("authorization", "")
+        if authz.lower().startswith("bearer "):
+            token = authz[7:].strip()
+        else:
+            for part in headers.get("cookie", "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == SESSION_COOKIE and v:
+                    token, via_cookie = v, True
+        kind, need = rbac.rule(method, path)
+        user = await to_thread.run_sync(auth_svc.resolve, token) if token else None
+        denied = None
+        role = None
+        if kind != "public":
+            if user is None:
+                denied = _json_reply(401, "Sign in to use EVAQ", "auth_required")
+            elif via_cookie and method in _UNSAFE and headers.get("x-evaq") is None:
+                denied = _json_reply(403, "Request refused: missing X-EVAQ header (cross-site protection)", "csrf")
+            elif kind == "admin" and not user["is_admin"]:
+                denied = _json_reply(403, "Only an administrator can do this", "forbidden")
+            elif kind == "role":
+                role = await to_thread.run_sync(auth_svc.project_role, user, rbac.project_of(path))
+                if not rbac.role_at_least(role, need):
+                    denied = _json_reply(403, f"Your role here is {role}; this needs {need} or above", "forbidden")
+        if denied:
+            if user is not None:
+                await to_thread.run_sync(lambda: auth_svc.event(
+                    "api.denied", denied[2].decode()[:300], by=user, project_id=rbac.project_of(path),
+                    method=method, path=path, status=denied[0]))
+            st, hdrs, body = denied
+            await send({"type": "http.response.start", "status": st, "headers": hdrs})
+            await send({"type": "http.response.body", "body": body})
+            return
+        if user is not None:
+            user = dict(user, project_role=role or user["role"])
+        tok = current_user.set(user)
+        status = {}
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                status["code"] = msg["status"]
+            await send(msg)
+
+        try:
+            await self.app(scope, receive, _send)
+        finally:
+            current_user.reset(tok)
+            if user is not None and method in _UNSAFE and path.startswith("/api/") and kind != "public" \
+                    and not path.startswith("/api/auth/"):
+                await to_thread.run_sync(lambda: auth_svc.event(
+                    "api.change", "", by=user, project_id=rbac.project_of(path), method=method, path=path,
+                    status=status.get("code")))
+
+
+app.add_middleware(AuthMiddleware)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 MAX_UPLOAD = 150 * 1024 * 1024
 
@@ -54,6 +147,143 @@ async def _cal_err(_req, exc):
 @app.get("/api/health")
 def health():
     return dict(status="ok", engine=ENGINE_NAME, version=ENGINE_VERSION, ocr_available=ingest.ocr_available())
+
+
+# ---------------------------------------------------------------------------
+# Sign-in, users, project roles, audit log
+# ---------------------------------------------------------------------------
+
+
+def _svc():
+    if auth_svc is None:
+        raise HTTPException(404, "Sign-in is off (set EVAQ_AUTH=1 to turn it on)")
+    return auth_svc
+
+
+def _auth_call(fn, *a, **kw):
+    from .auth.passwords import PasswordPolicyError
+    from .auth.service import AuthError
+    try:
+        return fn(*a, **kw)
+    except AuthError as e:
+        raise HTTPException(e.status, str(e))
+    except PasswordPolicyError as e:
+        raise HTTPException(422, str(e))
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(max_length=120)
+    password: str = Field(max_length=500)
+
+
+class PasswordChange(BaseModel):
+    old_password: str = Field(max_length=500)
+    new_password: str = Field(max_length=500)
+
+
+class UserCreate(BaseModel):
+    username: str
+    name: str
+    role: Literal["viewer", "engineer", "checker", "approver"]
+    password: Optional[str] = None
+    email: str = ""
+    is_admin: bool = False
+    auth_provider: str = "local"
+    external_subject: Optional[str] = None
+
+
+class UserPatch(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    role: Optional[Literal["viewer", "engineer", "checker", "approver"]] = None
+    is_admin: Optional[bool] = None
+    active: Optional[bool] = None
+
+
+class PasswordReset(BaseModel):
+    new_password: str = Field(max_length=500)
+
+
+class MemberSet(BaseModel):
+    user_id: str
+    role: Optional[Literal["viewer", "engineer", "checker", "approver"]] = None  # None = use the global role
+
+
+@app.get("/api/auth/status")
+def auth_status():
+    return dict(enabled=AUTH_ON, providers=["local"] if AUTH_ON else [], user=current_user.get(),
+                roles=list(rbac.ROLES), records=store.records.kind)
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginRequest, request: Request):
+    token, user = _auth_call(_svc().login, "local", body.model_dump())
+    r = JSONResponse(dict(token=token, user=user, expires_in_hours=_svc().session_hours))
+    r.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", secure=request.url.scheme == "https",
+                 max_age=int(_svc().session_hours * 3600), path="/")
+    return r
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    authz = request.headers.get("authorization", "")
+    token = authz[7:].strip() if authz.lower().startswith("bearer ") else request.cookies.get(SESSION_COOKIE)
+    _svc().logout(token, current_user.get())
+    r = JSONResponse(dict(ok=True))
+    r.delete_cookie(SESSION_COOKIE, path="/")
+    return r
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    _svc()
+    return current_user.get()
+
+
+@app.post("/api/auth/password")
+def auth_change_password(body: PasswordChange):
+    u = current_user.get()
+    _auth_call(_svc().set_password, u["id"], body.new_password, old=body.old_password, by=u)
+    return dict(ok=True, detail="Password changed – sign in again")
+
+
+@app.get("/api/auth/users")
+def auth_users():
+    return _svc().list_users()
+
+
+@app.post("/api/auth/users")
+def auth_create_user(body: UserCreate):
+    return _auth_call(_svc().create_user, by=current_user.get(), **body.model_dump())
+
+
+@app.patch("/api/auth/users/{uid}")
+def auth_update_user(uid: str, body: UserPatch):
+    return _auth_call(_svc().update_user, uid, by=current_user.get(), **body.model_dump())
+
+
+@app.post("/api/auth/users/{uid}/password")
+def auth_reset_password(uid: str, body: PasswordReset):
+    _auth_call(_svc().set_password, uid, body.new_password, by=current_user.get())
+    return dict(ok=True)
+
+
+@app.get("/api/auth/audit")
+def auth_audit(user_id: Optional[str] = None, project_id: Optional[str] = None, limit: int = Query(500, ge=1, le=5000)):
+    return _svc().audit_log(user_id=user_id, project_id=project_id, limit=limit)
+
+
+@app.get("/api/auth/projects/{pid}/members")
+def auth_members(pid: str):
+    _404(store.get_project, pid)
+    return _svc().members(pid)
+
+
+@app.put("/api/auth/projects/{pid}/members")
+def auth_set_member(pid: str, body: MemberSet):
+    _404(store.get_project, pid)
+    _auth_call(_svc().set_member, pid, body.user_id, body.role, by=current_user.get())
+    return _svc().members(pid)
 
 
 @app.get("/api/dashboard")
@@ -1508,13 +1738,13 @@ SIGN_ORDER = {"prepare": ("draft", "prepared"), "check": ("prepared", "checked")
 def _sign_revision(pid: str, rev: str, body: SignRequest, user=None) -> ReportRevision:
     dc = store.get_document_control(pid)
     rr = _find_rev(dc, rev)
-    name = (user.name if user is not None else body.name).strip()
+    name = (user["name"] if user is not None else body.name).strip()
     if not name:
         raise HTTPException(422, "A name is required to sign")
     if rr.status in ("approved", "superseded"):
         raise HTTPException(409, f"Report revision {rev} is {rr.status} and cannot be changed – raise a new revision")
     _doc_ctx(pid, revision=rev)  # the pinned records must be unchanged before anyone signs
-    so = Signoff(name=name, at=now(), comment=body.comment, user_id=getattr(user, "id", None))
+    so = Signoff(name=name, at=now(), comment=body.comment, user_id=(user or {}).get("id"))
     if body.step == "return":
         if rr.status == "draft":
             raise HTTPException(409, "Nothing to return – the revision has not been prepared")
@@ -1544,7 +1774,13 @@ def _sign_revision(pid: str, rev: str, body: SignRequest, user=None) -> ReportRe
 
 @app.post("/api/projects/{pid}/document/revisions/{rev}/sign")
 def sign_report_revision(pid: str, rev: str, body: SignRequest):
-    return _sign_revision(pid, rev, body)
+    user = current_user.get()
+    if user is not None:
+        need = rbac.SIGN_STEP_ROLE[body.step]
+        if not rbac.role_at_least(user["project_role"], need):
+            raise HTTPException(403, f"Your role here is {user['project_role']}; to {body.step} a revision you need "
+                                     f"{need} or above")
+    return _sign_revision(pid, rev, body, user)
 
 
 @app.get("/api/projects/{pid}/document/findings")

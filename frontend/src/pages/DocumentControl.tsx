@@ -2,6 +2,7 @@ import { CheckCircle2, FileType2, ImageDown, Plus, Trash2, Undo2, Upload } from 
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Field, Input } from "../components/ui";
 import { api } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { useStore } from "../lib/store";
 
 const NEXT: Record<string, { step: string; label: string }> = {
@@ -15,6 +16,8 @@ const TONE: Record<string, any> = { draft: "slate", prepared: "blue", checked: "
  *  references, assumptions and the action register. Exports per issued revision. */
 export default function DocumentControl({ did, rid, sid, cid }: { did: string; rid: string; sid: string; cid: string }) {
   const { projectId, toast } = useStore();
+  const auth = useAuth();
+  const signedIn = auth.enabled && !!auth.user;  // with sign-in on, the account signs (typed names are ignored)
   const [dc, setDc] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [rev, setRev] = useState("");
@@ -70,12 +73,13 @@ export default function DocumentControl({ did, rid, sid, cid }: { did: string; r
           <div className="rounded-lg border border-slate-200 p-2 mb-3 space-y-2">
             <div className="text-[12px]">Rev <b>{open.revision}</b> is <Badge tone={TONE[open.status]}>{open.status}</Badge> – next: {NEXT[open.status].label.toLowerCase()}</div>
             <div className="flex gap-2">
-              <Input placeholder="Your name" value={signer} onChange={(e) => setSigner(e.target.value)} />
+              {signedIn ? <span className="text-[12px] text-slate-600 self-center">Signing as <b>{auth.user!.name}</b></span>
+                : <Input placeholder="Your name" value={signer} onChange={(e) => setSigner(e.target.value)} />}
               <Input placeholder="Comment (optional)" value={comment} onChange={(e) => setComment(e.target.value)} />
             </div>
             <div className="flex gap-2">
-              <Button variant="primary" size="sm" icon={<CheckCircle2 size={13} />} disabled={!signer.trim()} onClick={() => run(() => api.signReportRevision(projectId, open.revision, { step: NEXT[open.status].step, name: signer, comment }).then(() => setComment("")), "Signed")}>{NEXT[open.status].label}</Button>
-              {open.status !== "draft" && <Button size="sm" icon={<Undo2 size={13} />} disabled={!signer.trim()} onClick={() => run(() => api.signReportRevision(projectId, open.revision, { step: "return", name: signer, comment }), "Returned for correction")}>Return for correction</Button>}
+              <Button variant="primary" size="sm" icon={<CheckCircle2 size={13} />} disabled={!signedIn && !signer.trim()} onClick={() => run(() => api.signReportRevision(projectId, open.revision, { step: NEXT[open.status].step, name: signer, comment }).then(() => setComment("")), "Signed")}>{NEXT[open.status].label}</Button>
+              {open.status !== "draft" && <Button size="sm" icon={<Undo2 size={13} />} disabled={!signedIn && !signer.trim()} onClick={() => run(() => api.signReportRevision(projectId, open.revision, { step: "return", name: signer, comment }), "Returned for correction")}>Return for correction</Button>}
             </div>
           </div>
         )}

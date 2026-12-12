@@ -470,10 +470,10 @@ def test_8_runs_are_immutable_snapshots(client, demo, tmp_path):
     wb = load_workbook(io.BytesIO(r.content))
     assert len(stored["model_snapshot"]["locations"]) == n_loc > 1
     # tampering with the stored record is detected
-    path = main.store._p(pid) / "runs" / f"{run_a['id']}.json"
-    rec = json.loads(path.read_text())
+    key = main.store._key(main.store._p(pid) / "runs" / f"{run_a['id']}.json")  # file or database record
+    rec = main.store.records.read(key)
     rec["summary"]["max_time_s"] = 1.0
-    path.write_text(json.dumps(rec))
+    main.store.records.write(key, rec)
     assert client.get(f"/api/projects/{pid}/reports/pdf", params=dict(run_id=run_a["id"])).status_code == 409
 
 

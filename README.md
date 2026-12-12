@@ -144,7 +144,7 @@ Interactive API docs: `http://127.0.0.1:8000/docs`.
 * Automatic interpretation is heuristic (colour, geometry, text). It proposes geometry with confidence scores; engineers
   must verify before final results. OCR for scanned sheets requires Tesseract on the server (included in the Docker
   image).
-* Single-user, file-based persistence. A multi-user deployment would add authentication, a database (e.g. PostgreSQL +
-  PostGIS) and a job queue for long-running vision tasks.
+* Multi-user sign-in, roles, audit log and a database store are available but off by default; see
+  `docs/phase5/multi-user.md`. A job queue for long-running vision tasks is not included.
 * The congestion model is a mesoscopic hydraulic model; agent-based microscopic simulation could be added as a further
   engine.

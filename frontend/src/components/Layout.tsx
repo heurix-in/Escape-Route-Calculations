@@ -1,10 +1,11 @@
 import clsx from "clsx";
 import {
   Activity, BarChart3, Building2, Calculator, CheckCircle2, ChevronDown, Compass, FileStack, Flag, FolderKanban,
-  GitCompareArrows, LayoutDashboard, Loader2, Save, ScanSearch, Settings, ShieldCheck, Spline, Users, XCircle, Info, Flame, Siren,
+  GitCompareArrows, LayoutDashboard, Loader2, LogOut, Save, UserCog, ScanSearch, Settings, ShieldCheck, Spline, Users, XCircle, Info, Flame, Siren,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
+import { useAuth } from "../lib/auth";
 import { useStore } from "../lib/store";
 import { CalStatus } from "./ui";
 
@@ -29,6 +30,8 @@ const NAV: { to: string; label: string; icon: ReactNode }[] = [
 export default function Layout({ children }: { children: ReactNode }) {
   const st = useStore();
   const { project, drawings, drawing, dirty, busy, toasts } = st;
+  const auth = useAuth();
+  const nav = auth.enabled ? [...NAV, { to: "/users", label: "Users & Audit", icon: <UserCog size={17} /> }] : NAV;
   return (
     <div className="h-screen flex bg-canvas text-slate-800">
       <aside className="w-60 shrink-0 bg-navy text-slate-300 flex flex-col">
@@ -42,7 +45,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           </div>
         </div>
         <nav className="flex-1 overflow-y-auto py-3 px-2.5 space-y-0.5">
-          {NAV.map((n) => (
+          {nav.map((n) => (
             <NavLink key={n.to} to={n.to} end={n.to === "/"}
               className={({ isActive }) => clsx("flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] transition-colors",
                 isActive ? "bg-white/10 text-white font-medium shadow-inner" : "hover:bg-white/5 hover:text-white")}>
@@ -77,6 +80,12 @@ export default function Layout({ children }: { children: ReactNode }) {
           {drawing && <CalStatus status={drawing.calibration.status} />}
           <div className="ml-auto flex items-center gap-3">
             {busy && <span className="flex items-center gap-1.5 text-xs text-slate-500"><Loader2 size={14} className="animate-spin" />Working…</span>}
+            {auth.enabled && auth.user && (
+              <span className="flex items-center gap-2 text-[12px] text-slate-600">
+                <span title={auth.user.username}>{auth.user.name} · {auth.user.role}</span>
+                <button title="Sign out" className="text-slate-400 hover:text-navy" onClick={() => { if (!dirty || confirm("Discard unsaved drawing annotations?")) auth.logout(); }}><LogOut size={15} /></button>
+              </span>
+            )}
             {drawing && (
               <button onClick={() => st.saveModel()} disabled={!dirty}
                 className={clsx("flex items-center gap-1.5 text-[13px] px-3 py-1.5 rounded-lg", dirty ? "bg-teal text-white hover:bg-teal-600" : "text-slate-400")}>

@@ -255,16 +255,16 @@ def test_issued_revision_stays_pinned(client, demo):
 def test_altered_record_blocks_the_revision(client, demo):
     pid = demo["pid"]
     main = client.main
-    f = main.store._p(pid) / "runs" / f"{demo['unc']['id']}.json"
-    data = json.loads(f.read_text())
-    original = f.read_text()
+    key = main.store._key(main.store._p(pid) / "runs" / f"{demo['unc']['id']}.json")  # file or database record
+    original = main.store.records.read(key)
+    data = json.loads(json.dumps(original))
     data["clearance"]["p90"] = 1.0
-    f.write_text(json.dumps(data))
+    main.store.records.write(key, data)
     try:
         r = client.get(f"/api/projects/{pid}/reports/pdf", params=dict(revision="A"))
         assert r.status_code == 409
     finally:
-        f.write_text(original)
+        main.store.records.write(key, original)
     assert client.get(f"/api/projects/{pid}/reports/pdf", params=dict(revision="A")).status_code == 200
 
 
