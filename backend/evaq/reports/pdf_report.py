@@ -323,6 +323,63 @@ def build_pdf(ctx: dict) -> bytes:
     if run["overrides"]["closed_edges"] or run["overrides"]["unavailable_destinations"]:
         S.append(Paragraph(f"Closure scenario: closed segments {run['overrides']['closed_edges']}, unavailable destinations "
                            f"{run['overrides']['unavailable_destinations']}.", BODY))
+    ea = run.get("escape_analysis")
+    H("Escape Route Analysis and Acceptance Criteria")
+    if ea:
+        for t in (ea["definitions"]["criteria"], "Dead end: " + ea["definitions"]["dead_end"],
+                  "Common path of travel: " + ea["definitions"]["common_path"],
+                  "Single point of failure: " + ea["definitions"]["single_point_of_failure"],
+                  "Area worst case: " + ea["definitions"]["farthest_point"]):
+            S.append(Paragraph(t, SMALL))
+        if ea["criteria_sets"]:
+            rows = [["Criteria set", "Time (s)", "Dist. (m)", "Dead end (m)", "Common path (m)", "Indep. routes",
+                     "Width (m)", "Door (m)", "Ladder", "Basis"]]
+            for c_ in ea["criteria_sets"]:
+                rows.append([Paragraph(c_["name"], CELL), _f(c_["max_travel_time_s"], 0), _f(c_["max_distance_m"], 0),
+                             _f(c_["max_dead_end_m"], 0), _f(c_["max_common_path_m"], 0),
+                             c_["min_independent_routes"] or "–", _f(c_["min_route_width_m"], 2),
+                             _f(c_["min_door_width_m"], 2), "yes" if c_["allow_ladder"] else "no",
+                             Paragraph(c_["basis"], CELL)])
+            S += [Spacer(1, 2), Paragraph("Acceptance criteria sets (user inputs)", H2),
+                  _table(rows, [30 * mm, 12 * mm, 12 * mm, 14 * mm, 16 * mm, 13 * mm, 12 * mm, 12 * mm, 11 * mm, 48 * mm])]
+        rows = [["Location", "Verdict", "Common path (m)", "Dead end (m)", "Indep. routes", "Reason(s)"]]
+        for r in res:
+            a_, e_ = r.get("assessment") or {}, r.get("escape") or {}
+            rows.append([Paragraph(f"{r['location_id']} {r['name']}", CELL), (a_.get("verdict") or "").replace("_", " ").upper(),
+                         _f(e_.get("common_path_m")), _f(e_.get("dead_end_m")), e_.get("node_independent_routes", "–"),
+                         Paragraph("<br/>".join(a_.get("reasons", [])) + (f"<br/><i>{a_['criteria_name']} – {a_['criteria_source']}</i>"
+                                   if a_.get("criteria_name") else ""), CELL)])
+        S += [Spacer(1, 2), Paragraph("Pass / fail per location", H2),
+              _table(rows, [32 * mm, 16 * mm, 18 * mm, 16 * mm, 14 * mm, 84 * mm])]
+        if ea["areas"]:
+            rows = [["Area", "Farthest point", "Time (s)", "Dist. (m)", "Verdict", "Reason(s)"]]
+            for a_ in ea["areas"]:
+                w_ = a_.get("worst") or {}
+                wp = a_.get("worst_point") or {}
+                rows.append([Paragraph(f"{a_['area_id']} {a_['name']} ({a_['category'].replace('_', ' ')}, {a_['level']})", CELL),
+                             Paragraph(f"{wp.get('source', '–')} at {_f(wp['xy'][0] * mpu)}, {_f(wp['xy'][1] * mpu)} m"
+                                       if wp else (a_.get("problem") or "none"), CELL),
+                             _f(w_.get("total_time_s")), _f(w_.get("distance_m")),
+                             a_["assessment"]["verdict"].replace("_", " ").upper(),
+                             Paragraph("<br/>".join(a_["assessment"]["reasons"]), CELL)])
+            S += [Spacer(1, 2), Paragraph("Areas – farthest credible occupied point", H2),
+                  _table(rows, [34 * mm, 30 * mm, 14 * mm, 14 * mm, 16 * mm, 72 * mm])]
+        if ea["dead_ends"]:
+            rows = [["ID", "Tip", "Branch point", "Length (m)", "Segments", "Occupied by"]]
+            for b in ea["dead_ends"]:
+                rows.append([b["id"], Paragraph(b["tip"], CELL), Paragraph(b["junction"], CELL), _f(b["length_m"]),
+                             " ".join(b["segments"]),
+                             Paragraph(", ".join(f"{o['id']} ({o['distance_to_junction_m']:.1f} m)" for o in b["occupied_by"]) or "–", CELL)])
+            S += [Spacer(1, 2), Paragraph("Dead ends", H2), _table(rows, [14 * mm, 40 * mm, 34 * mm, 18 * mm, 30 * mm, 44 * mm])]
+        if ea["single_points_of_failure"]:
+            rows = [["Item", "Type", "Routes depending on it", "Persons"]]
+            for x in ea["single_points_of_failure"]:
+                rows.append([f"{x['kind']} {x['id']}", x["type"].replace("_", " "), Paragraph(", ".join(x["used_by"]), CELL),
+                             x["personnel"]])
+            S += [Spacer(1, 2), Paragraph("Single points of failure (loss leaves no route)", H2),
+                  _table(rows, [30 * mm, 30 * mm, 100 * mm, 20 * mm])]
+    else:
+        S.append(Paragraph("Escape route analysis was not run for this calculation.", BODY))
     H("Critical Locations")
     crit = [r for r in res if r["status"] != "ok" or r["single_route_dependent"] or "provisional" in r["flags"]]
     if crit:
@@ -397,6 +454,18 @@ def build_pdf(ctx: dict) -> bytes:
             obs.append(f"{r['name']}: no viable escape route – {'; '.join(r['warnings'])}.")
         if "exceeds_criteria" in r["flags"]:
             obs.append(f"{r['name']} exceeds the project criterion ({r['total_time_s']:.0f} s).")
+    if ea:
+        nf = sum(1 for r in res if (r.get("assessment") or {}).get("verdict") == "fail")
+        if nf:
+            obs.append(f"{nf} location(s) fail the applied acceptance criteria (user inputs); reasons in the escape route "
+                       "analysis section.")
+        occ = [b for b in ea["dead_ends"] if b["occupied_by"]]
+        if occ:
+            obs.append(f"{len(occ)} occupied dead end(s): " + ", ".join(f"{b['id']} {b['length_m']:.0f} m" for b in occ) + ".")
+        if ea["single_points_of_failure"]:
+            top = ea["single_points_of_failure"][0]
+            obs.append(f"Single point of failure used by most routes: {top['kind']} {top['id']} "
+                       f"({len(top['used_by'])} route(s), {top['personnel']} persons).")
     if sm["single_route_dependent"]:
         obs.append(f"{sm['single_route_dependent']} location(s) rely on a single escape route; provision of an independent "
                    "alternative route should be reviewed.")

@@ -14,7 +14,23 @@ RESULT_COLUMNS = [
     ("Horizontal Travel Time (s)", "walk_time_s"), ("Vertical Movement Time (s)", "vertical_time_s"),
     ("Additional Delay (s)", "additional_delay_s"), ("Total Estimated Travel Time (s)", "total_time_s"),
     ("Alternative Route Available", None), ("Route Status", None), ("Revision Impact", None),
+    ("Verdict", None), ("Criteria Applied", None), ("Reason(s)", None), ("Common Path (m)", None),
+    ("Dead-end Travel (m)", None), ("Junction-independent Routes", None), ("Single Points of Failure", None),
 ]
+
+
+def escape_cells(r: dict) -> list:
+    a = r.get("assessment") or {}
+    e = r.get("escape") or {}
+    return [
+        (a.get("verdict") or "").replace("_", " ").upper(),
+        a.get("criteria_name") or "–",
+        " | ".join(a.get("reasons", [])),
+        e.get("common_path_m"),
+        e.get("dead_end_m"),
+        e.get("node_independent_routes"),
+        " ".join(f"{x['id']}" for x in e.get("single_points_of_failure", [])),
+    ]
 
 
 def _alt(r):
@@ -37,7 +53,7 @@ def result_rows(run: dict, impacts: dict | None = None) -> list[list]:
         for _, k in RESULT_COLUMNS:
             if k:
                 row.append(r.get(k))
-        row += [_alt(r), _status(r), (impacts or {}).get(r["location_id"], "")]
+        row += [_alt(r), _status(r), (impacts or {}).get(r["location_id"], "")] + escape_cells(r)
         out.append(row)
     return out
 
@@ -69,6 +85,52 @@ def _sheet(wb, title, header, rows, widths=None):
     if rows:
         ws.auto_filter.ref = ws.dimensions
     return ws
+
+
+def escape_sheets(wb, run: dict) -> None:
+    ea = run.get("escape_analysis")
+    if not ea:
+        return
+    rows = []
+    for r in run["results"]:
+        for c in (r.get("assessment") or {}).get("checks", []):
+            rows.append([r["location_id"], r["name"], c["label"], c["value"], c["limit"], c["unit"], c["margin"],
+                         c["result"].replace("_", " "), c.get("driver") or c.get("detail") or ""])
+    for a in ea["areas"]:
+        w = a.get("worst") or {}
+        for c in (w.get("assessment") or {}).get("checks", []):
+            rows.append([f"area {a['area_id']}", f"{a['name']} – farthest point", c["label"], c["value"], c["limit"],
+                         c["unit"], c["margin"], c["result"].replace("_", " "), c.get("driver") or c.get("detail") or ""])
+        for c in a["assessment"]["checks"]:
+            rows.append([f"area {a['area_id']}", a["name"], c["label"], c["value"], c["limit"], c["unit"], c["margin"],
+                         c["result"].replace("_", " "), c.get("driver") or c.get("detail") or ""])
+    _sheet(wb, "Criteria Checks", ["Location / area", "Name", "Check", "Value", "Limit", "Unit", "Margin", "Result",
+                                   "Driven by"], rows, {2: 30, 3: 28, 9: 70})
+    _sheet(wb, "Areas", ["Area", "Name", "Level", "Category", "Head count", "Points sampled", "Points beyond snap",
+                         "Farthest point (page x, y)", "Farthest point type", "Worst time (s)", "Worst distance (m)",
+                         "Worst destination", "Common path (m)", "Dead end (m)", "Locations", "Verdict", "Criteria",
+                         "Reason(s)"],
+           [[a["area_id"], a["name"], a["level"], a["category"], a["personnel"], a["points_sampled"],
+             a["interior_points_beyond_snap"], (a.get("worst_point") or {}).get("xy"),
+             (a.get("worst_point") or {}).get("source"), (a.get("worst") or {}).get("total_time_s"),
+             (a.get("worst") or {}).get("distance_m"), (a.get("worst") or {}).get("destination_name"),
+             ((a.get("worst") or {}).get("escape") or {}).get("common_path_m"),
+             ((a.get("worst") or {}).get("escape") or {}).get("dead_end_m"), " ".join(a["locations"]),
+             a["assessment"]["verdict"].replace("_", " ").upper(), a["assessment"]["criteria_name"] or "–",
+             " | ".join(a["assessment"]["reasons"])] for a in ea["areas"]], {2: 26, 18: 90})
+    _sheet(wb, "Dead Ends", ["ID", "Level", "Tip", "Branch point", "Length (m)", "Segments", "Occupied by"],
+           [[b["id"], b["level"], b["tip"], b["junction"], b["length_m"], " ".join(b["segments"]),
+             "; ".join(f"{o['id']} ({o['distance_to_junction_m']} m)" for o in b["occupied_by"])] for b in ea["dead_ends"]],
+           {3: 30, 4: 30, 7: 40})
+    _sheet(wb, "Single Points of Failure", ["Type", "ID", "Kind", "Label", "Used by", "Persons"],
+           [[s["kind"], s["id"], s["type"], s.get("label", ""), " ".join(s["used_by"]), s["personnel"]]
+            for s in ea["single_points_of_failure"]])
+    _sheet(wb, "Criteria Sets", ["ID", "Name", "Basis", "Max time (s)", "Max distance (m)", "Max dead end (m)",
+                                 "Max common path (m)", "Min independent routes", "Min route width (m)",
+                                 "Min door width (m)", "Ladders allowed", "Upward travel allowed"],
+           [[c["id"], c["name"], c["basis"], c["max_travel_time_s"], c["max_distance_m"], c["max_dead_end_m"],
+             c["max_common_path_m"], c["min_independent_routes"], c["min_route_width_m"], c["min_door_width_m"],
+             c["allow_ladder"], c["allow_upward_travel"]] for c in ea["criteria_sets"]], {2: 30, 3: 60})
 
 
 def build_xlsx(ctx: dict) -> bytes:
@@ -107,7 +169,8 @@ def build_xlsx(ctx: dict) -> bytes:
                 impacts[r["location_id"]] = f"{r['impact']} {r['delta_time_s']:+.1f} s ({r.get('pct_change') or 0:+.1f}%)"
             else:
                 impacts[r["location_id"]] = r["impact"]
-    _sheet(wb, "Results", [c for c, _ in RESULT_COLUMNS], result_rows(run, impacts), {2: 28, 4: 26, 12: 30})
+    _sheet(wb, "Results", [c for c, _ in RESULT_COLUMNS], result_rows(run, impacts), {2: 28, 4: 26, 12: 30, 15: 80})
+    escape_sheets(wb, run)
     rows = []
     for r in run["results"]:
         for sg in r.get("segments", []):

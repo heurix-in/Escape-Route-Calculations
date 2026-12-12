@@ -101,7 +101,7 @@ export default function DrawingCanvas({
   const [tool, setTool] = useState<Tool>(defaultTool);
   const [edgeKind, setEdgeKind] = useState<EdgeKind>("walkway");
   const [nodeType, setNodeType] = useState<string>("junction");
-  const [zoneKind, setZoneKind] = useState<ZoneKind>("obstacle");
+  const [zoneKind, setZoneKind] = useState<ZoneKind | "occupied_area">("obstacle");
   const [newStatus, setNewStatus] = useState<Status>("confirmed");
   const [chainStart, setChainStart] = useState<string | null>(null);
   const [draft, setDraft] = useState<number[][]>([]);
@@ -305,7 +305,15 @@ export default function DrawingCanvas({
   const finishZone = () => {
     if (draft.length >= 3) {
       const pts = draft.map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100]);
-      st.edit((m) => { m.zones.push({ id: nextId("Z", m.zones), kind: zoneKind, points: pts, level: curLevel, label: "", source: "manual", confidence: 1 }); });
+      if (zoneKind === "occupied_area") {
+        st.edit((m) => {
+          m.areas = m.areas || [];
+          const id = nextId("A", m.areas);
+          m.areas.push({ id, name: `Area ${id}`, points: pts, level: curLevel, category: "process", occupied: true, personnel: 0, person_category: "normal",
+            criteria_id: null, assigned_destination: null, sample_corners: true, sample_grid: true, notes: "", status: "confirmed" });
+          setTimeout(() => st.select({ type: "area", id }), 0);
+        });
+      } else st.edit((m) => { m.zones.push({ id: nextId("Z", m.zones), kind: zoneKind, points: pts, level: curLevel, label: "", source: "manual", confidence: 1 }); });
     }
     setDraft([]);
   };
@@ -319,6 +327,7 @@ export default function DrawingCanvas({
         m.edges = m.edges.filter((e) => e.a !== sel.id && e.b !== sel.id);
       } else if (sel.type === "edge") m.edges = m.edges.filter((e) => e.id !== sel.id);
       else if (sel.type === "zone") m.zones = m.zones.filter((z) => z.id !== sel.id);
+      else if (sel.type === "area") m.areas = (m.areas || []).filter((z) => z.id !== sel.id);
       else if (sel.type === "location") m.locations = m.locations.filter((l) => l.id !== sel.id);
       else if (sel.type === "destination") m.destinations = m.destinations.filter((d) => d.id !== sel.id);
     });
@@ -450,6 +459,15 @@ export default function DrawingCanvas({
                 <Line key={z.id} points={flat(z.points)} closed fill={s.fill} stroke={sel ? "#00A99D" : s.stroke} strokeWidth={sel ? 2.5 : 1}
                   strokeScaleEnabled={false} dash={z.kind.endsWith("proposed") || z.kind === "unclassified" ? [6, 4] : undefined}
                   onClick={(ev) => { if (tool === "select") { ev.cancelBubble = true; st.select({ type: "zone", id: z.id }); } }} />
+              );
+            })}
+            {/* occupied areas (escape analysis) */}
+            {(model?.areas || []).filter((a) => onLevel(a.level) && a.points.length >= 3).map((a) => {
+              const sel = selection?.type === "area" && selection.id === a.id;
+              return (
+                <Line key={"area-" + a.id} points={flat(a.points)} closed fill="rgba(124,58,237,0.07)" stroke={sel ? "#00A99D" : "#7C3AED"} strokeWidth={sel ? 2.5 : 1.2}
+                  strokeScaleEnabled={false} dash={[10, 5]}
+                  onClick={(ev) => { if (tool === "select") { ev.cancelBubble = true; st.select({ type: "area", id: a.id }); } }} />
               );
             })}
             {/* heatmap */}
@@ -617,7 +635,7 @@ export default function DrawingCanvas({
         )}
         {tool === "edge" && <MiniSelect value={edgeKind} onChange={(v) => setEdgeKind(v as EdgeKind)} options={EDGE_KINDS} />}
         {tool === "node" && <MiniSelect value={nodeType} onChange={setNodeType} options={["junction", "door", "gate", "exit", "stair_landing", "ladder_landing", "access"]} />}
-        {tool === "zone" && <MiniSelect value={zoneKind} onChange={(v) => setZoneKind(v as ZoneKind)} options={ZONE_KINDS} />}
+        {tool === "zone" && <MiniSelect value={zoneKind} onChange={(v) => setZoneKind(v as any)} options={[...ZONE_KINDS, "occupied_area"]} />}
         {(tool === "edge" || tool === "node") && <MiniSelect value={newStatus} onChange={(v) => setNewStatus(v as Status)} options={["confirmed", "proposed"]} />}
       </div>
 

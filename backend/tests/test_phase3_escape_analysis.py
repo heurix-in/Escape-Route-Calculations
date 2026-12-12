@@ -440,3 +440,53 @@ def test_demo_plant_phase3():
     assert {a["area_id"] for a in ea["areas"]} == {"A-COMP", "A-PUMP", "A-PR"}
     for a in ea["areas"]:
         assert a["worst"]["total_time_s"] >= max(res(r, l)["total_time_s"] for l in a["locations"])
+
+
+# ---------------------------------------------------------------------------
+# Reports carry the Phase 3 results
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def p3_client(tmp_path_factory):
+    import importlib
+    import os
+
+    os.environ["EVAQ_DATA_DIR"] = str(tmp_path_factory.mktemp("p3data"))
+    import evaq.main as main
+
+    importlib.reload(main)
+    from fastapi.testclient import TestClient
+
+    return TestClient(main.app)
+
+
+def test_reports_show_verdicts_and_escape_sheets(p3_client):
+    """The demo plant gets example criteria sets; the XLSX has the new sheets,
+    the results sheet and the CSV carry a verdict and reason for each location,
+    and the PDF renders."""
+    import csv
+    import io
+
+    from openpyxl import load_workbook
+
+    c = p3_client
+    d = c.post("/api/demo").json()
+    pid, ids = d["project"]["id"], d["drawings"]
+    run = c.post(f"/api/projects/{pid}/drawings/{ids['A']}/calculate", json={"label": "A"}).json()
+    assert run["escape_analysis"]["verdicts"]["fail"] >= 1
+    loc1 = next(r for r in run["results"] if r["location_id"] == "LOC-01")
+    assert loc1["assessment"]["verdict"] == "fail"
+    assert loc1["escape"]["single_points_of_failure"][0]["id"] == "J2"
+    x = c.get(f"/api/projects/{pid}/reports/xlsx", params=dict(run_id=run["id"])).content
+    wb = load_workbook(io.BytesIO(x))
+    for name in ("Criteria Checks", "Areas", "Dead Ends", "Single Points of Failure", "Criteria Sets"):
+        assert name in wb.sheetnames
+    header = [cell.value for cell in next(wb["Results"].iter_rows(max_row=1))]
+    assert "Verdict" in header and "Reason(s)" in header
+    rows = list(csv.reader(io.StringIO(c.get(f"/api/projects/{pid}/reports/csv", params=dict(run_id=run["id"])).text)))
+    hdr = next(r for r in rows if "Verdict" in r)
+    row = next(r for r in rows if r and r[0] == "LOC-01")
+    assert row[hdr.index("Verdict")] == "FAIL" and "common path" in row[hdr.index("Reason(s)")].lower()
+    pdf = c.get(f"/api/projects/{pid}/reports/pdf", params=dict(run_id=run["id"]))
+    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"

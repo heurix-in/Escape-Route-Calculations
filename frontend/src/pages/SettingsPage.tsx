@@ -5,6 +5,8 @@ import { api } from "../lib/api";
 import { guard, useStore } from "../lib/store";
 import type { Settings } from "../lib/types";
 
+const AREA_CATS = ["process", "utility", "tank_farm", "building", "platform", "pipe_rack", "jetty", "other"];
+
 export default function SettingsPage() {
   const st = useStore();
   const [s, setS] = useState<Settings | null>(null);
@@ -30,6 +32,25 @@ export default function SettingsPage() {
                 <td key={k}><NumInput nullable={k !== "horizontal"} value={p[k]} step={0.05} onChange={(v) => up((x) => { (x.speed_profiles[p.id] as any)[k] = v; })} /></td>
               ))}
               <td>{!["normal"].includes(p.id) && <button className="text-slate-400 hover:text-bad" onClick={() => up((x) => { delete x.speed_profiles[p.id]; })}><Trash2 size={13} /></button>}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </Card>
+      <Card title="Acceptance criteria sets" sub="User inputs for the project's basis of design. EVAQ contains no regulatory values. Blank = not checked. A location uses its own set, else its area's, else the set for the area category, else the default."
+        actions={<Button size="sm" icon={<Plus size={13} />} onClick={() => up((x) => { x.escape.criteria_sets.push({ id: `CS${x.escape.criteria_sets.length + 1}`, name: "New criteria set", basis: "User input – not a regulatory value. Confirm against the project basis of design.", max_travel_time_s: null, max_distance_m: null, max_dead_end_m: null, max_common_path_m: null, min_independent_routes: null, min_route_width_m: null, min_door_width_m: null, allow_ladder: true, allow_upward_travel: true }); })}>Criteria set</Button>} pad={false}>
+        <table className="tbl">
+          <thead><tr><th>ID</th><th>Name</th><th>Max time s</th><th>Max dist. m</th><th>Max dead end m</th><th>Max common path m</th><th>Min indep. routes</th><th>Min width m</th><th>Min door m</th><th>Ladder ok</th><th>Climb ok</th><th>Basis</th><th></th></tr></thead>
+          <tbody>{s.escape.criteria_sets.map((c, i) => (
+            <tr key={i}>
+              <td className="w-20"><Input value={c.id} onChange={(e) => up((x) => { x.escape.criteria_sets[i].id = e.target.value; })} /></td>
+              <td className="w-48"><Input value={c.name} onChange={(e) => up((x) => { x.escape.criteria_sets[i].name = e.target.value; })} /></td>
+              {(["max_travel_time_s", "max_distance_m", "max_dead_end_m", "max_common_path_m", "min_independent_routes", "min_route_width_m", "min_door_width_m"] as const).map((k) => (
+                <td key={k} className="w-20"><NumInput nullable value={c[k]} onChange={(v) => up((x) => { (x.escape.criteria_sets[i] as any)[k] = v; })} /></td>
+              ))}
+              <td><input type="checkbox" checked={c.allow_ladder} onChange={(e) => up((x) => { x.escape.criteria_sets[i].allow_ladder = e.target.checked; })} /></td>
+              <td><input type="checkbox" checked={c.allow_upward_travel} onChange={(e) => up((x) => { x.escape.criteria_sets[i].allow_upward_travel = e.target.checked; })} /></td>
+              <td><Input value={c.basis} onChange={(e) => up((x) => { x.escape.criteria_sets[i].basis = e.target.value; })} /></td>
+              <td><button className="text-slate-400 hover:text-bad" onClick={() => up((x) => { x.escape.criteria_sets.splice(i, 1); })}><Trash2 size={13} /></button></td>
             </tr>
           ))}</tbody>
         </table>
@@ -65,6 +86,33 @@ export default function SettingsPage() {
           <div className="flex flex-col gap-2 mt-3">
             <Toggle checked={s.respect_direction} onChange={(v) => up((x) => { x.respect_direction = v; })} label="Respect one-way escape-arrow directions" />
             <Toggle checked={s.include_proposed} onChange={(v) => up((x) => { x.include_proposed = v; })} label="Allow unverified (proposed) geometry – results flagged provisional" />
+          </div>
+        </Card>
+        <Card title="Stairs and ladders" sub="Engineering inputs. Mobility-impaired and assisted persons never use ladders.">
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Ladder use"><Select value={s.vertical.ladder_use} onChange={(v) => up((x) => { x.vertical.ladder_use = v as any; })} options={[
+              { value: "allowed", label: "Allowed" }, { value: "last_resort", label: "Last resort only" }, { value: "not_allowed", label: "Not allowed" }]} /></Field>
+            <Field label="Last-resort weight (×)" hint="route choice only"><NumInput value={s.vertical.ladder_penalty_factor} step={0.5} onChange={(v) => up((x) => { x.vertical.ladder_penalty_factor = v || 1; })} /></Field>
+            <Field label="Ladder direction"><Select value={s.vertical.ladder_direction} onChange={(v) => up((x) => { x.vertical.ladder_direction = v as any; })} options={[
+              { value: "both", label: "Up and down" }, { value: "down_only", label: "Down only" }]} /></Field>
+            <Field label="Get on / off ladder (s)"><NumInput value={s.vertical.ladder_transfer_s} onChange={(v) => up((x) => { x.vertical.ladder_transfer_s = v || 0; })} /></Field>
+            <Field label="Rise check tolerance (m)"><NumInput value={s.vertical.rise_tolerance_m} step={0.1} onChange={(v) => up((x) => { x.vertical.rise_tolerance_m = v || 0; })} /></Field>
+          </div>
+        </Card>
+        <Card title="Escape route analysis" sub="Area sampling and route independence">
+          <div className="grid grid-cols-2 gap-2">
+            <Toggle checked={s.escape.enabled} onChange={(v) => up((x) => { x.escape.enabled = v; })} label="Run escape route analysis" />
+            <span />
+            <Field label="Area sampling along routes (m)"><NumInput value={s.escape.area_sample_step_m} onChange={(v) => up((x) => { x.escape.area_sample_step_m = v || 5; })} /></Field>
+            <Field label="Area interior grid (m)"><NumInput value={s.escape.area_grid_step_m} onChange={(v) => up((x) => { x.escape.area_grid_step_m = v || 10; })} /></Field>
+            <Field label="Routes may meet within (m) of a destination"><NumInput value={s.escape.independence_merge_m} onChange={(v) => up((x) => { x.escape.independence_merge_m = v ?? 5; })} /></Field>
+            <Field label="Default criteria set"><Select value={s.escape.default_criteria_id || ""} onChange={(v) => up((x) => { x.escape.default_criteria_id = v || null; })}
+              options={[{ value: "", label: "None (use project criterion)" }, ...s.escape.criteria_sets.map((c) => ({ value: c.id, label: c.name }))]} /></Field>
+            {AREA_CATS.map((cat) => (
+              <Field key={cat} label={`Criteria for ${cat.replace("_", " ")} areas`}><Select value={s.escape.area_category_criteria[cat] || ""}
+                onChange={(v) => up((x) => { if (v) x.escape.area_category_criteria[cat] = v; else delete x.escape.area_category_criteria[cat]; })}
+                options={[{ value: "", label: "Default" }, ...s.escape.criteria_sets.map((c) => ({ value: c.id, label: c.name }))]} /></Field>
+            ))}
           </div>
         </Card>
         <Card title="Revision comparison colours">

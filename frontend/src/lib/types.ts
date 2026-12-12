@@ -25,14 +25,22 @@ export interface Location {
   id: string; name: string; x: number; y: number; level: string; personnel: number; category: string;
   assigned_destination?: string | null; start_delay_s: number; notes: string;
   status?: Status; source?: string; confidence?: number; reason?: string;
+  area_id?: string | null; criteria_id?: string | null;
 }
 export interface Destination {
   id: string; name: string; x: number; y: number; level: string; category: DestCategory; capacity?: number | null;
   available: boolean; accessible: boolean; notes: string;
   status?: Status; source?: string; confidence?: number; reason?: string;
 }
+export type AreaCategory = "process" | "utility" | "tank_farm" | "building" | "platform" | "pipe_rack" | "jetty" | "other";
+export interface Area {
+  id: string; name: string; points: number[][]; level: string; category: AreaCategory; occupied: boolean;
+  personnel: number; person_category: string; criteria_id?: string | null; assigned_destination?: string | null;
+  sample_corners: boolean; sample_grid: boolean; notes: string; status?: Status;
+}
 export interface DrawingModel {
   levels: Level[]; nodes: Node[]; edges: Edge[]; zones: Zone[]; locations: Location[]; destinations: Destination[];
+  areas?: Area[];
 }
 export interface Calibration {
   status: "uncalibrated" | "suggested" | "confirmed"; metres_per_unit?: number | null; method?: string | null;
@@ -67,6 +75,21 @@ export interface Settings {
   respect_direction: boolean; snap_tolerance_m: number; alternatives_k: number; heat_bands: HeatBand[];
   heat_step_m: number; diff_colors: { added: string; removed: string; modified: string; unchanged: string };
   congestion: Record<string, number | boolean>;
+  vertical: VerticalSettings;
+  escape: EscapeSettings;
+}
+export interface CriteriaSet {
+  id: string; name: string; basis: string; max_travel_time_s: number | null; max_distance_m: number | null;
+  max_dead_end_m: number | null; max_common_path_m: number | null; min_independent_routes: number | null;
+  min_route_width_m: number | null; min_door_width_m: number | null; allow_ladder: boolean; allow_upward_travel: boolean;
+}
+export interface VerticalSettings {
+  ladder_use: "allowed" | "last_resort" | "not_allowed"; ladder_penalty_factor: number;
+  ladder_direction: "both" | "down_only"; ladder_transfer_s: number; rise_tolerance_m: number;
+}
+export interface EscapeSettings {
+  enabled: boolean; area_sample_step_m: number; area_grid_step_m: number; independence_merge_m: number;
+  criteria_sets: CriteriaSet[]; area_category_criteria: Record<string, string>; default_criteria_id: string | null;
 }
 export interface ProjectInfo {
   name: string; facility: string; client: string; location: string; project_number: string; engineer: string; description: string;
@@ -94,12 +117,46 @@ export interface RouteResult {
   per_destination: { destination_id: string; name: string; category: string; reachable: boolean; distance_m?: number; travel_time_s?: number; total_time_s?: number }[];
   independent_routes: number; single_route_dependent: boolean; critical_edges: string[];
   pre_movement: { label: string; seconds: number }[];
+  area_id?: string | null; escape?: EscapeMetrics; assessment?: Assessment;
+}
+export type Verdict = "pass" | "fail" | "review" | "not_assessed";
+export interface CriteriaCheck {
+  check: string; label: string; value: any; limit: any; unit: string; margin: number | null;
+  result: "pass" | "fail" | "not_checked"; driver: string; detail: string;
+}
+export interface Assessment {
+  verdict: Verdict; criteria_id: string | null; criteria_name: string | null; criteria_basis: string | null;
+  criteria_source: string; checks: CriteriaCheck[]; reasons: string[]; parts?: { part: string; verdict: Verdict }[];
+}
+export interface SpofItem { kind: "node" | "segment"; id: string; type: string; label: string; used_by?: string[]; personnel?: number }
+export interface EscapeMetrics {
+  common_path_m: number | null; common_path_end?: string; common_path_ends_by?: string; node_independent_routes: number;
+  single_points_of_failure: SpofItem[]; dead_end_m: number | null; dead_end_id?: string | null;
+  vertical: { levels?: string[]; ascent_m?: number; descent_m?: number; stairs?: string[]; ladders?: string[]; vertical_time_s?: number };
+  widths?: any;
+}
+export interface DeadEnd {
+  id: string; junction: string; tip: string; length_m: number; segments: string[]; level: string;
+  tip_xy: number[] | null; junction_xy: number[] | null; ends_at_door: boolean;
+  occupied_by: { id: string; name: string; distance_to_junction_m: number }[];
+}
+export interface AreaResult {
+  area_id: string; name: string; level: string; category: string; personnel: number; person_category: string;
+  points_sampled: number; points_without_route: number; interior_points_beyond_snap: number; points_in_obstacles: number;
+  problem?: string | null; worst_point: { xy: number[]; source: string; estimated_time_s: number; access_leg_m: number } | null;
+  worst: RouteResult | null; locations: string[]; assessment: Assessment; personnel_counted_at?: string;
+}
+export interface EscapeAnalysis {
+  definitions: Record<string, string>; criteria_sets: CriteriaSet[]; verdicts: Record<Verdict, number>;
+  area_verdicts: Record<Verdict, number>; areas: AreaResult[]; dead_ends: DeadEnd[]; single_points_of_failure: SpofItem[];
 }
 export interface RunSummary {
   total_locations: number; total_personnel: number; total_destinations: number; available_destinations: number;
   valid_routes: number; no_route: number; average_time_s: number | null; max_time_s: number | null;
   max_distance_m: number | null; exceeding_criteria: number; single_route_dependent: number; provisional: number;
   personnel_without_route: number;
+  verdict_pass?: number; verdict_fail?: number; verdict_review?: number; verdict_not_assessed?: number;
+  areas?: number; area_fail?: number; dead_ends?: number; occupied_dead_ends?: number; single_points_of_failure?: number;
 }
 export interface CalcRun {
   id: string; kind: "calculation"; label: string; created_at: string; engine: { name: string; version: string };
@@ -108,6 +165,8 @@ export interface CalcRun {
   network: { nodes: number; segments_used: number; segments_excluded: Record<string, string>; proposed_segments_used: string[] };
   warnings: string[]; assumptions: string[]; summary: RunSummary; results: RouteResult[];
   drawing_check?: DrawingCheckGate;
+  escape_analysis?: EscapeAnalysis | null;
+  destinations?: { destination_id: string; name: string; assigned: number; capacity: number | null; over_capacity: boolean; assigned_from_areas?: number }[];
 }
 export interface HeatSegment { edge_id: string; level: string; points: number[][]; values: (number | null)[]; directed: boolean; provisional: boolean }
 export interface Heatmap { category: string; bands: HeatBand[]; segments: HeatSegment[]; max_s: number | null; unreachable_samples: number; warnings: string[]; provisional?: boolean; destinations_excluded_inaccessible?: string[] }

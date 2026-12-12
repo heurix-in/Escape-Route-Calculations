@@ -17,7 +17,7 @@ export const LAYERS: { key: LayerKey; label: string }[] = [
   { key: "heatmap", label: "9 · Evacuation time heatmap" },
 ];
 
-export type Selection = { type: "node" | "edge" | "zone" | "location" | "destination"; id: string } | null;
+export type Selection = { type: "node" | "edge" | "zone" | "location" | "destination" | "area"; id: string } | null;
 
 export interface Toast { id: number; kind: "ok" | "error" | "info"; text: string }
 
